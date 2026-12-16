@@ -1,0 +1,53 @@
+# Environment, credentials & secrets
+.env
+*.env
+.env.*
+!.env.example
+backend/.env
+!backend/.env.example
+secrets/
+credentials*.json
+*secret*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+backend/venv/
+
+# Local databases & backups
+*.db
+*.sqlite
+*.sqlite3
+*.sql
+*.bak
+backend/maritime_desk.db
+
+# Node / Vite frontend
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+.vite/
+*.local
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Logs & OS/Editor artifacts
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
