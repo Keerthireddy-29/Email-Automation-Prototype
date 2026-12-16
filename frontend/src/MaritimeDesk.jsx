@@ -298,7 +298,9 @@ export default function MaritimeDesk() {
   // Enquiry Form State
   const [form, setForm] = useState(() => createDefaultEnquiryForm());
   const [productRows, setProductRows] = useState(() => createDefaultProductRows());
+  const [createEnquiryAttempted, setCreateEnquiryAttempted] = useState(false);
   const [editingDraftId, setEditingDraftId] = useState(null);
+  const [editingEnquiryId, setEditingEnquiryId] = useState(null);
 
   // Supplier & Customer Form State
   const [supForm, setSupForm] = useState({
@@ -322,6 +324,7 @@ export default function MaritimeDesk() {
 
   // RFQ Dispatch State
   const [rfqSupplierEmails, setRfqSupplierEmails] = useState([]);
+  const [rfqSupplierSearch, setRfqSupplierSearch] = useState('');
   const [showAllRfqSuppliers, setShowAllRfqSuppliers] = useState(false);
   const [sendingRfq, setSendingRfq] = useState(false);
   const [compareScope, setCompareScope] = useState('reference');
@@ -353,11 +356,20 @@ export default function MaritimeDesk() {
   };
 
   const TO_USD_RATES = { USD: 1, EUR: 1.08, SGD: 0.74, INR: 0.012, AED: 0.272, GBP: 1.27 };
+  const convertCurrency = (amount, fromCurrency, toCurrency) => {
+    const from = (fromCurrency || 'USD').toUpperCase();
+    const to = (toCurrency || 'USD').toUpperCase();
+    const value = Number(amount || 0);
+    if (value <= 0 || !TO_USD_RATES[from] || !TO_USD_RATES[to]) return value;
+    return value * TO_USD_RATES[from] / TO_USD_RATES[to];
+  };
   const quoteToUsd = (q) => {
-    const p = Number(q?.quoted_price_mt || 0);
-    if (p <= 0) return 0;
-    const cur = (q?.currency || 'USD').toUpperCase();
-    return p * (TO_USD_RATES[cur] || 1);
+    return convertCurrency(q?.quoted_price_mt, q?.currency, 'USD');
+  };
+  const getQuoteEnquiryCurrency = (q) => {
+    const linkedRfq = rfqs.find((r) => r.id === q?.rfq_id);
+    const linkedEnquiry = enquiries.find((e) => e.id === linkedRfq?.enquiry_id);
+    return (linkedEnquiry?.currency || q?.currency || 'USD').toUpperCase();
   };
 
   const authFetch = async (url, options = {}) => {
@@ -924,7 +936,9 @@ export default function MaritimeDesk() {
     setSelectedEnquiry(null);
     setSelectedRfqId(null);
     setEditingDraftId(null);
+    setEditingEnquiryId(null);
     setAuditLogs([]);
+    setCreateEnquiryAttempted(false);
     setForm(createDefaultEnquiryForm());
     setProductRows(createDefaultProductRows());
     setEmails([]);
@@ -947,8 +961,57 @@ export default function MaritimeDesk() {
     setSelectedEmail(null);
     setShowSourceEmailInForm(false);
     setEditingDraftId(null);
+    setEditingEnquiryId(null);
+    setCreateEnquiryAttempted(false);
     setForm(createDefaultEnquiryForm());
     setProductRows(createDefaultProductRows());
+    navigateTab('new-enquiry');
+  };
+
+  const startEditingSelectedEnquiry = () => {
+    if (!selectedEnquiry) return;
+    const existingLines = Array.isArray(selectedEnquiry.product_lines) && selectedEnquiry.product_lines.length > 0
+      ? selectedEnquiry.product_lines
+      : [{
+          product: (selectedEnquiry.fuel_grade || 'VLSFO').split(',')[0].trim(),
+          spec: '',
+          min_qty: selectedEnquiry.min_qty,
+          max_qty: selectedEnquiry.max_qty,
+          uom: selectedEnquiry.uom || 'MT',
+          remarks: '',
+        }];
+
+    setForm({
+      ...createDefaultEnquiryForm(),
+      customer_name: selectedEnquiry.customer_name || '',
+      contact_name: selectedEnquiry.contact_name || '',
+      contact_email: selectedEnquiry.contact_email || '',
+      vessel_name: selectedEnquiry.vessel_name || '',
+      imo: selectedEnquiry.imo || '',
+      port: selectedEnquiry.port || '',
+      delivery_location: selectedEnquiry.delivery_location || '',
+      delivery_type: selectedEnquiry.delivery_type || 'Barge',
+      eta_from: selectedEnquiry.eta_from || '',
+      eta_to: selectedEnquiry.eta_to || '',
+      etd: selectedEnquiry.etd || '',
+      currency: selectedEnquiry.currency || 'USD',
+      payment_term: selectedEnquiry.payment_term || '30 Days',
+      remarks: selectedEnquiry.remarks || '',
+      source_email_id: selectedEnquiry.source_email_id || null,
+    });
+    setProductRows(existingLines.map((line, idx) => ({
+      id: Date.now() + idx,
+      product: line.product || 'VLSFO',
+      spec: line.spec || DEFAULT_GRADE_SPECS[line.product] || 'ISO 8217:2017',
+      min_qty: line.min_qty ?? '',
+      max_qty: line.max_qty ?? '',
+      uom: line.uom || 'MT',
+      remarks: line.remarks || '',
+    })));
+    setEditingDraftId(null);
+    setEditingEnquiryId(selectedEnquiry.id);
+    setCreateEnquiryAttempted(false);
+    setSelectedEmail(null);
     navigateTab('new-enquiry');
   };
 
@@ -957,6 +1020,8 @@ export default function MaritimeDesk() {
     setSelectedEmail(emailObj);
     setShowSourceEmailInForm(false);
     setEditingDraftId(null);
+    setEditingEnquiryId(null);
+    setCreateEnquiryAttempted(false);
     const extracted = extractEnquiryFromEmail(emailObj, ports, customers);
     setForm({
       ...createDefaultEnquiryForm(),
@@ -996,28 +1061,50 @@ export default function MaritimeDesk() {
     setTab('email-detail');
   };
 
+  const getCreateEnquiryErrors = () => ({
+    customer_name: !form.customer_name.trim(),
+    inquiry_date: !form.inquiry_date,
+    port: !form.port.trim(),
+    currency: !form.currency,
+    productRows: productRows.map((row) => {
+      const minQty = Number(row.min_qty);
+      const maxQty = Number(row.max_qty);
+      return {
+        product: !row.product,
+        min_qty: !row.min_qty || !Number.isFinite(minQty) || minQty <= 0,
+        max_qty: !row.max_qty || !Number.isFinite(maxQty) || maxQty <= 0 || maxQty < minQty,
+      };
+    }),
+  });
+  const createEnquiryErrors = getCreateEnquiryErrors();
+
   const handleCreateEnquiry = async () => {
-    const primary = productRows[0];
-    if (!form.customer_name.trim() || !form.port.trim() || !primary?.product) {
-      notify('Please fill all mandatory fields marked with *', 'error');
+    setCreateEnquiryAttempted(true);
+    const errors = getCreateEnquiryErrors();
+    const hasMissingRequiredFields =
+      errors.customer_name ||
+      errors.inquiry_date ||
+      errors.port ||
+      errors.currency ||
+      errors.productRows.some((row) => row.product || row.min_qty || row.max_qty);
+
+    if (hasMissingRequiredFields) {
+      notify('Complete the mandatory fields highlighted in red before creating the enquiry.', 'error');
+      window.requestAnimationFrame(() => {
+        const firstInvalidField = document.querySelector('[aria-invalid="true"]');
+        if (firstInvalidField) {
+          firstInvalidField.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          firstInvalidField.focus({ preventScroll: true });
+        }
+      });
       return;
     }
-    for (let i = 0; i < productRows.length; i += 1) {
-      const row = productRows[i];
-      const rMin = Number(row.min_qty);
-      const rMax = Number(row.max_qty);
-      if (!row.product || !row.min_qty || !row.max_qty) {
-        notify(`Fill product and min/max quantities on line ${i + 1}`, 'error');
-        return;
-      }
-      if (!Number.isFinite(rMin) || !Number.isFinite(rMax) || rMin <= 0 || rMax < rMin) {
-        notify(`Line ${i + 1} (${row.product}): Max Qty must be >= Min Qty and > 0`, 'error');
-        return;
-      }
-    }
+
+    const primary = productRows[0];
     const minQ = Number(primary.min_qty);
     const maxQ = Number(primary.max_qty);
-    const enqId = `ENQ-2026-${Math.floor(1000 + Math.random() * 9000)}`;
+    const enqId = editingEnquiryId || `ENQ-2026-${Math.floor(1000 + Math.random() * 9000)}`;
+    const editedEnquiry = editingEnquiryId && selectedEnquiry?.id === editingEnquiryId ? selectedEnquiry : null;
     const uniqueGrades = Array.from(new Set(productRows.map((r) => r.product)));
     const payload = {
       id: enqId,
@@ -1065,12 +1152,22 @@ export default function MaritimeDesk() {
         await authFetch(`${API_BASE}/drafts/${encodeURIComponent(editingDraftId)}`, { method: 'DELETE' }).catch(() => {});
         setEditingDraftId(null);
       }
+      setEditingEnquiryId(null);
       setForm(createDefaultEnquiryForm());
       setProductRows(createDefaultProductRows());
+      setCreateEnquiryAttempted(false);
       setSelectedEmail(null);
       await loadState();
-      openEnquiryDetails({ ...payload, status: 'Enquiry', created_at: new Date().toISOString() });
-      notify(`Sales Enquiry ${enqId} created & stored in database`);
+      openEnquiryDetails({
+        ...(editedEnquiry || {}),
+        ...payload,
+        status: editedEnquiry?.status || 'Enquiry',
+        revision: editedEnquiry ? Number(editedEnquiry.revision || 1) + 1 : 1,
+        created_at: editedEnquiry?.created_at || new Date().toISOString(),
+      });
+      notify(
+        editedEnquiry ? `Sales Enquiry ${enqId} updated` : `Sales Enquiry ${enqId} created & stored in database`
+      );
     } catch {
       notify('Backend unreachable — check FastAPI server', 'error');
     }
@@ -1890,7 +1987,7 @@ export default function MaritimeDesk() {
       const allGradesAccepted = requestedGrades.length <= 1 || requestedGrades.every((g) => acceptedGradeSet.has(g));
 
       if (linkedEnq && allGradesAccepted && !linkedEnq.offer_sent_at && !linkedEnq.confirmed_at) {
-        notify(`Quote accepted for ${data.fuel_grade || normalizeQuoteGrade(quoteObj)} (${quoteObj.currency} ${data.cost_price_mt}/MT). Ready to send offer to customer.`);
+        notify(`Quote accepted for ${data.fuel_grade || normalizeQuoteGrade(quoteObj)} (${data.currency || linkedEnq.currency} ${data.cost_price_mt}/MT). Ready to send offer to customer.`);
         openCustomerOfferModal({
           ...linkedEnq,
           winning_supplier: data.winning_supplier,
@@ -1898,7 +1995,7 @@ export default function MaritimeDesk() {
           selling_price_mt: data.selling_price_mt,
         }, { ...quoteObj, status: 'ACCEPTED', margin_per_mt: data.margin_per_mt, selling_price_mt: data.selling_price_mt });
       } else {
-        notify(`Accepted ${data.fuel_grade || normalizeQuoteGrade(quoteObj)} from ${data.winning_supplier} (${quoteObj.currency} ${data.cost_price_mt}/MT). Accept remaining grade(s) or send offer.`);
+        notify(`Accepted ${data.fuel_grade || normalizeQuoteGrade(quoteObj)} from ${data.winning_supplier} (${data.currency || linkedEnq?.currency || quoteObj.currency} ${data.cost_price_mt}/MT). Accept remaining grade(s) or send offer.`);
       }
     }
   };
@@ -1914,7 +2011,7 @@ export default function MaritimeDesk() {
           const sp =
             manualVal !== undefined && manualVal !== ''
               ? Number(manualVal)
-              : Number(aq.selling_price_mt ?? aq.quoted_price_mt ?? 0);
+              : Number(aq.selling_price_mt ?? convertCurrency(aq.quoted_price_mt, aq.currency, cur));
           return `  • ${g} (${qtyText}): ${cur} ${sp.toFixed(2)} / ${enq.uom || 'MT'}`;
         })
       : [];
@@ -3087,6 +3184,11 @@ export default function MaritimeDesk() {
                                         <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                           {acceptedList.length > 1 ? `${normalizeQuoteGrade(aq)}: ` : ''}{aq.currency} {aq.quoted_price_mt}/MT
                                         </span>
+                                        {(aq.currency || 'USD').toUpperCase() !== (enq.currency || 'USD').toUpperCase() && (
+                                          <span className="text-[10px] text-slate-500">
+                                            ≈ {enq.currency} {convertCurrency(aq.quoted_price_mt, aq.currency, enq.currency).toFixed(2)}/MT
+                                          </span>
+                                        )}
                                         <button
                                           type="button"
                                           onClick={() => openSupplierEmailModal(aq.supplier_name, aq.supplier_email, aq.rfq_id, aq)}
@@ -3133,7 +3235,7 @@ export default function MaritimeDesk() {
                                   <div className="space-y-1 text-xs font-semibold text-blue-700">
                                     {acceptedList.map((aq) => (
                                       <div key={aq.id} className="whitespace-nowrap">
-                                        {normalizeQuoteGrade(aq)}: {Number(aq.margin_per_mt || 0) >= 0 ? '+' : ''}{aq.currency} {Number(aq.margin_per_mt || 0).toFixed(2)}/MT
+                                        {normalizeQuoteGrade(aq)}: {Number(aq.margin_per_mt || 0) >= 0 ? '+' : ''}{enq.currency} {Number(aq.margin_per_mt || 0).toFixed(2)}/MT
                                       </div>
                                     ))}
                                   </div>
@@ -3150,7 +3252,7 @@ export default function MaritimeDesk() {
                                   <div className="space-y-1 text-xs">
                                     {acceptedList.map((aq) => (
                                       <div key={aq.id} className="whitespace-nowrap">
-                                        {normalizeQuoteGrade(aq)}: {aq.currency} {Number(aq.selling_price_mt || 0).toFixed(2)}/MT
+                                        {normalizeQuoteGrade(aq)}: {enq.currency} {Number(aq.selling_price_mt || 0).toFixed(2)}/MT
                                       </div>
                                     ))}
                                   </div>
@@ -4021,8 +4123,16 @@ export default function MaritimeDesk() {
                           payment_term: found ? found.term : prev.payment_term,
                         }));
                       }}
-                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                      aria-invalid={createEnquiryAttempted && createEnquiryErrors.customer_name}
+                      className={`w-full border rounded-lg px-3 py-2 text-sm ${
+                        createEnquiryAttempted && createEnquiryErrors.customer_name
+                          ? 'border-red-500 ring-2 ring-red-100 bg-red-50/40'
+                          : 'border-slate-300'
+                      }`}
                     />
+                    {createEnquiryAttempted && createEnquiryErrors.customer_name && (
+                      <p className="mt-1 text-[11px] text-red-600">Customer is required.</p>
+                    )}
                     <datalist id="customer-list">
                       {customers.map((c) => (
                         <option key={c.name} value={c.name} />
@@ -4051,8 +4161,16 @@ export default function MaritimeDesk() {
                       type="date"
                       value={form.inquiry_date}
                       onChange={(e) => setForm({ ...form, inquiry_date: e.target.value })}
-                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                      aria-invalid={createEnquiryAttempted && createEnquiryErrors.inquiry_date}
+                      className={`w-full border rounded-lg px-3 py-2 text-sm ${
+                        createEnquiryAttempted && createEnquiryErrors.inquiry_date
+                          ? 'border-red-500 ring-2 ring-red-100 bg-red-50/40'
+                          : 'border-slate-300'
+                      }`}
                     />
+                    {createEnquiryAttempted && createEnquiryErrors.inquiry_date && (
+                      <p className="mt-1 text-[11px] text-red-600">Inquiry date is required.</p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -4070,8 +4188,16 @@ export default function MaritimeDesk() {
                       list="port-list"
                       value={form.port}
                       onChange={(e) => setForm({ ...form, port: e.target.value })}
-                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                      aria-invalid={createEnquiryAttempted && createEnquiryErrors.port}
+                      className={`w-full border rounded-lg px-3 py-2 text-sm ${
+                        createEnquiryAttempted && createEnquiryErrors.port
+                          ? 'border-red-500 ring-2 ring-red-100 bg-red-50/40'
+                          : 'border-slate-300'
+                      }`}
                     />
+                    {createEnquiryAttempted && createEnquiryErrors.port && (
+                      <p className="mt-1 text-[11px] text-red-600">Port is required.</p>
+                    )}
                     <datalist id="port-list">
                       {ports.map((p) => (
                         <option key={p} value={p} />
@@ -4194,7 +4320,12 @@ export default function MaritimeDesk() {
                               }
                               setProductRows(copy);
                             }}
-                            className="border border-slate-300 rounded px-2 py-1.5 text-sm bg-white"
+                            aria-invalid={createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.product}
+                            className={`border rounded px-2 py-1.5 text-sm bg-white ${
+                              createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.product
+                                ? 'border-red-500 ring-2 ring-red-100'
+                                : 'border-slate-300'
+                            }`}
                           >
                             <option value="VLSFO">VLSFO</option>
                             <option value="HSFO">HSFO</option>
@@ -4223,8 +4354,16 @@ export default function MaritimeDesk() {
                               copy[idx].min_qty = e.target.value;
                               setProductRows(copy);
                             }}
-                            className="w-24 border border-slate-300 rounded px-2 py-1.5 text-sm"
+                            aria-invalid={createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.min_qty}
+                            className={`w-24 border rounded px-2 py-1.5 text-sm ${
+                              createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.min_qty
+                                ? 'border-red-500 ring-2 ring-red-100 bg-red-50/40'
+                                : 'border-slate-300'
+                            }`}
                           />
+                          {createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.min_qty && (
+                            <p className="mt-1 text-[10px] text-red-600">Must be greater than 0.</p>
+                          )}
                         </td>
                         <td className="p-2">
                           <input
@@ -4235,8 +4374,16 @@ export default function MaritimeDesk() {
                               copy[idx].max_qty = e.target.value;
                               setProductRows(copy);
                             }}
-                            className="w-24 border border-slate-300 rounded px-2 py-1.5 text-sm"
+                            aria-invalid={createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.max_qty}
+                            className={`w-24 border rounded px-2 py-1.5 text-sm ${
+                              createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.max_qty
+                                ? 'border-red-500 ring-2 ring-red-100 bg-red-50/40'
+                                : 'border-slate-300'
+                            }`}
                           />
+                          {createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.max_qty && (
+                            <p className="mt-1 text-[10px] text-red-600">Must be ≥ min qty and greater than 0.</p>
+                          )}
                         </td>
                         <td className="p-2 text-xs font-medium">MT</td>
                         <td className="p-2">
@@ -4286,7 +4433,12 @@ export default function MaritimeDesk() {
                       <select
                         value={form.currency}
                         onChange={(e) => setForm({ ...form, currency: e.target.value })}
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
+                        aria-invalid={createEnquiryAttempted && createEnquiryErrors.currency}
+                        className={`w-full border rounded-lg px-3 py-2 text-sm bg-white ${
+                          createEnquiryAttempted && createEnquiryErrors.currency
+                            ? 'border-red-500 ring-2 ring-red-100 bg-red-50/40'
+                            : 'border-slate-300'
+                        }`}
                       >
                         <option>USD</option>
                         <option>EUR</option>
@@ -4294,6 +4446,9 @@ export default function MaritimeDesk() {
                         <option>INR</option>
                         <option>AED</option>
                       </select>
+                      {createEnquiryAttempted && createEnquiryErrors.currency && (
+                        <p className="mt-1 text-[11px] text-red-600">Currency is required.</p>
+                      )}
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">Payment Term</label>
@@ -4317,10 +4472,10 @@ export default function MaritimeDesk() {
               {/* Sticky Bottom Action Bar */}
               <div className="fixed bottom-0 left-64 right-0 bg-white border-t border-slate-200 px-8 py-3.5 flex items-center justify-end gap-3 z-10">
                 <button
-                  onClick={() => navigateTab('dashboard')}
+                  onClick={() => (editingEnquiryId ? openEnquiryDetails(selectedEnquiry) : navigateTab('dashboard'))}
                   className="px-4 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
-                  CANCEL
+                  {editingEnquiryId ? 'BACK TO ENQUIRY' : 'CANCEL'}
                 </button>
                 <button
                   onClick={handleSaveDraft}
@@ -4332,7 +4487,7 @@ export default function MaritimeDesk() {
                   onClick={handleCreateEnquiry}
                   className="px-5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
                 >
-                  CREATE ENQUIRY
+                  {editingEnquiryId ? 'SAVE ENQUIRY CHANGES' : 'CREATE ENQUIRY'}
                 </button>
               </div>
             </div>
@@ -4454,6 +4609,11 @@ export default function MaritimeDesk() {
                                     <div key={aq.id} className="text-xs">
                                       <span className="font-bold text-slate-700 mr-1">{normalizeQuoteGrade(aq)}:</span>
                                       {aq.currency} {Number(aq.quoted_price_mt).toFixed(2)}/MT{' '}
+                                      {(aq.currency || 'USD').toUpperCase() !== (enq.currency || 'USD').toUpperCase() && (
+                                        <span className="text-[10px] text-slate-500">
+                                          (≈ {enq.currency} {convertCurrency(aq.quoted_price_mt, aq.currency, enq.currency).toFixed(2)}/MT){' '}
+                                        </span>
+                                      )}
                                       <button
                                         type="button"
                                         onClick={(e) => {
@@ -4508,10 +4668,11 @@ export default function MaritimeDesk() {
                                 <div className="space-y-1 text-xs">
                                   {acceptedQuotesForEnq.map((aq) => {
                                     const m = aq.margin_per_mt != null ? Number(aq.margin_per_mt) : 0;
-                                    const showM = enq.offer_sent_at || (aq.selling_price_mt != null && Number(aq.selling_price_mt) !== Number(aq.quoted_price_mt));
+                                    const convertedCost = convertCurrency(aq.quoted_price_mt, aq.currency, enq.currency);
+                                    const showM = enq.offer_sent_at || (aq.selling_price_mt != null && Number(aq.selling_price_mt) !== convertedCost);
                                     return (
                                       <div key={aq.id}>
-                                        {normalizeQuoteGrade(aq)}: {showM ? `${m >= 0 ? '+' : ''}${aq.currency} ${m.toFixed(2)}` : '—'}
+                                        {normalizeQuoteGrade(aq)}: {showM ? `${m >= 0 ? '+' : ''}${enq.currency} ${m.toFixed(2)}` : '—'}
                                       </div>
                                     );
                                   })}
@@ -4526,7 +4687,7 @@ export default function MaritimeDesk() {
                                     const showSp = sp != null && (enq.offer_sent_at || Number(sp) !== Number(aq.quoted_price_mt));
                                     return (
                                       <div key={aq.id}>
-                                        {normalizeQuoteGrade(aq)}: {showSp ? `${aq.currency} ${sp.toFixed(2)}/MT` : 'Set manual'}
+                                        {normalizeQuoteGrade(aq)}: {showSp ? `${enq.currency} ${sp.toFixed(2)}/MT` : 'Set manual'}
                                       </div>
                                     );
                                   })}
@@ -4627,6 +4788,22 @@ export default function MaritimeDesk() {
                   </div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <button
+                      type="button"
+                      onClick={() => navigateTab('enquiries')}
+                      className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" /> Back to Enquiries
+                    </button>
+                    {!rfqs.some((rfq) => rfq.enquiry_id === selectedEnquiry.id) && (
+                      <button
+                        type="button"
+                        onClick={startEditingSelectedEnquiry}
+                        className="px-3.5 py-2 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold flex items-center gap-1.5"
+                      >
+                        <FileEdit className="w-3.5 h-3.5" /> Edit Enquiry
+                      </button>
+                    )}
+                    <button
                       onClick={() => setConfirmDelete({ type: 'enquiry', id: selectedEnquiry.id, label: `${selectedEnquiry.id} (${selectedEnquiry.customer_name})` })}
                       className="px-3.5 py-2 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold flex items-center gap-1.5"
                     >
@@ -4658,19 +4835,9 @@ export default function MaritimeDesk() {
                     })()}
                     <button
                       onClick={() => {
-                        const curRev = Number(selectedEnquiry.revision || 1);
-                        const sentEmails = new Set(
-                          rfqs
-                            .filter((r) => r.enquiry_id === selectedEnquiry.id && Number(r.enquiry_revision || 1) === curRev && r.dispatch_status !== 'FAILED')
-                            .flatMap((r) => (r.suppliers || []).map((s) => (s.supplier_email || '').toLowerCase()))
-                        );
-                        const gLines = getRfqGradeLines(selectedEnquiry);
-                        const uncontacted = suppliers.filter((s) => s.email && !sentEmails.has(s.email.toLowerCase()));
-                        const fullMatches = uncontacted.filter((s) => evaluateSupplierForEnquiry(s, selectedEnquiry, gLines).matchLevel === 'FULL');
-                        const partialMatches = uncontacted.filter((s) => evaluateSupplierForEnquiry(s, selectedEnquiry, gLines).matchLevel === 'PARTIAL');
-                        const defaultPicked = fullMatches.length > 0 ? fullMatches : partialMatches;
-                        setRfqSupplierEmails(defaultPicked.map((s) => s.email));
-                        setShowAllRfqSuppliers(defaultPicked.length === 0);
+                        setRfqSupplierEmails([]);
+                        setRfqSupplierSearch('');
+                        setShowAllRfqSuppliers(false);
                         navigateTab('prepare-rfq');
                       }}
                       className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
@@ -4755,7 +4922,8 @@ export default function MaritimeDesk() {
                           {acceptedMulti.map((aq) => {
                             const g = normalizeQuoteGrade(aq);
                             const m = Number(aq.margin_per_mt ?? 0);
-                            const sp = Number(aq.selling_price_mt ?? (Number(aq.quoted_price_mt || 0) + m));
+                            const convertedCost = convertCurrency(aq.quoted_price_mt, aq.currency, selectedEnquiry.currency);
+                            const sp = Number(aq.selling_price_mt ?? (convertedCost + m));
                             return (
                               <div key={aq.id} className="bg-white p-3 rounded-lg border border-emerald-200 flex items-center justify-between gap-2">
                                 <div>
@@ -4774,9 +4942,14 @@ export default function MaritimeDesk() {
                                 </div>
                                 <div className="text-right">
                                   <div className="text-emerald-700 font-bold">Cost {aq.currency} {Number(aq.quoted_price_mt).toFixed(2)}/MT</div>
+                                  {(aq.currency || 'USD').toUpperCase() !== (selectedEnquiry.currency || 'USD').toUpperCase() && (
+                                    <div className="text-[10px] text-slate-500">
+                                      ≈ {selectedEnquiry.currency} {convertCurrency(aq.quoted_price_mt, aq.currency, selectedEnquiry.currency).toFixed(2)}/MT
+                                    </div>
+                                  )}
                                   <div className="text-blue-700 font-semibold">
-                                    {selectedEnquiry.offer_sent_at || Number(sp) !== Number(aq.quoted_price_mt)
-                                      ? `Margin ${m >= 0 ? '+' : ''}${aq.currency} ${m.toFixed(2)} • Offer ${aq.currency} ${sp.toFixed(2)}/MT`
+                                    {selectedEnquiry.offer_sent_at || Number(sp) !== convertedCost
+                                      ? `Margin ${m >= 0 ? '+' : ''}${selectedEnquiry.currency} ${m.toFixed(2)} • Offer ${selectedEnquiry.currency} ${sp.toFixed(2)}/MT`
                                       : 'Manual selling price not set yet'}
                                   </div>
                                 </div>
@@ -4945,7 +5118,7 @@ export default function MaritimeDesk() {
                           <div className="space-y-0.5 mt-1">
                             {refGradeGroups.map((grp) => grp.lowestQuote && (
                               <p key={grp.grade} className="text-xs text-emerald-700 font-semibold">
-                                [{grp.grade}] Lowest Cost: {grp.lowestQuote.currency} {grp.lowestQuote.quoted_price_mt}/MT ({grp.lowestQuote.supplier_name}) • Margin: +{grp.lowestQuote.currency} {getQuoteMargin(grp.lowestQuote).toFixed(2)}/MT • Offer: {grp.lowestQuote.currency} {(Number(grp.lowestQuote.quoted_price_mt) + getQuoteMargin(grp.lowestQuote)).toFixed(2)}/MT
+                                [{grp.grade}] Lowest Cost: {grp.lowestQuote.currency} {grp.lowestQuote.quoted_price_mt}/MT ({grp.lowestQuote.supplier_name}) • Margin: +{selectedEnquiry.currency} {getQuoteMargin(grp.lowestQuote).toFixed(2)}/MT • Offer: {selectedEnquiry.currency} {(convertCurrency(grp.lowestQuote.quoted_price_mt, grp.lowestQuote.currency, selectedEnquiry.currency) + getQuoteMargin(grp.lowestQuote)).toFixed(2)}/MT
                               </p>
                             ))}
                           </div>
@@ -4997,8 +5170,9 @@ export default function MaritimeDesk() {
                                   const isLowest = grp.lowestQuote && q.id === grp.lowestQuote.id;
                                   const isAccepted = q.status === 'ACCEPTED';
                                   const qMargin = getQuoteMargin(q);
+                                  const convertedCost = convertCurrency(q.quoted_price_mt, q.currency, selectedEnquiry.currency);
                                   const offerVal = Number(q.quoted_price_mt || 0) > 0
-                                    ? (Number(q.quoted_price_mt) + qMargin).toFixed(2)
+                                    ? Number((isAccepted ? q.selling_price_mt : null) ?? (convertedCost + qMargin)).toFixed(2)
                                     : '—';
                                   return (
                                     <tr key={q.id} className={isAccepted ? 'bg-emerald-50/70' : isLowest ? 'bg-emerald-50/30' : ''}>
@@ -5027,9 +5201,9 @@ export default function MaritimeDesk() {
                                       <td className="px-3.5 py-2.5 font-bold text-slate-900">
                                         {Number(q.quoted_price_mt) > 0 ? `${q.currency} ${q.quoted_price_mt}/MT` : 'No Price'}
                                       </td>
-                                      <td className="px-3.5 py-2.5 font-semibold text-blue-700">+{q.currency} {qMargin.toFixed(2)}/MT</td>
+                                      <td className="px-3.5 py-2.5 font-semibold text-blue-700">+{selectedEnquiry.currency} {qMargin.toFixed(2)}/MT</td>
                                       <td className="px-3.5 py-2.5 font-bold text-slate-900">
-                                        {offerVal !== '—' ? `${q.currency} ${offerVal}/MT` : '—'}
+                                        {offerVal !== '—' ? `${selectedEnquiry.currency} ${offerVal}/MT` : '—'}
                                       </td>
                                       <td className="px-3.5 py-2.5">
                                         <span className={`px-2 py-0.5 rounded-full font-semibold ${isAccepted ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-700'}`}>
@@ -5137,24 +5311,9 @@ export default function MaritimeDesk() {
             const switchPreparedEnquiry = (nextEnq) => {
               if (!nextEnq) return;
               setSelectedEnquiry(nextEnq);
-              const nextRev = Number(nextEnq.revision || 1);
-              const sentSet = new Set(
-                rfqs
-                  .filter(
-                    (r) =>
-                      r.enquiry_id === nextEnq.id &&
-                      Number(r.enquiry_revision || 1) === nextRev &&
-                      r.dispatch_status !== 'FAILED'
-                  )
-                  .flatMap((r) => (r.suppliers || []).map((s) => (s.supplier_email || '').toLowerCase()))
-              );
-              const nextGradeLines = getRfqGradeLines(nextEnq);
-              const uncontacted = suppliers.filter((s) => s.email && !sentSet.has((s.email || '').toLowerCase()));
-              const fullMatches = uncontacted.filter((s) => evaluateSupplierForEnquiry(s, nextEnq, nextGradeLines).matchLevel === 'FULL');
-              const partialMatches = uncontacted.filter((s) => evaluateSupplierForEnquiry(s, nextEnq, nextGradeLines).matchLevel === 'PARTIAL');
-              const picked = fullMatches.length > 0 ? fullMatches : partialMatches;
-              setRfqSupplierEmails(picked.map((s) => s.email));
-              setShowAllRfqSuppliers(picked.length === 0);
+              setRfqSupplierEmails([]);
+              setRfqSupplierSearch('');
+              setShowAllRfqSuppliers(false);
             };
             const evaluatedSuppliers = suppliers
               .map((sup) => ({ sup, match: evaluateSupplierForEnquiry(sup, selectedEnquiry, draftPreview.gradeLines) }))
@@ -5165,14 +5324,31 @@ export default function MaritimeDesk() {
                 return (b.match.matchedGrades.length - a.match.matchedGrades.length) || (a.sup.name || '').localeCompare(b.sup.name || '');
               });
             const matchingCount = evaluatedSuppliers.filter((x) => x.match.recommended).length;
-            const visibleSuppliers = showAllRfqSuppliers
-              ? evaluatedSuppliers
-              : evaluatedSuppliers.filter((x) => x.match.recommended || rfqSupplierEmails.includes(x.sup.email) || Boolean(alreadySentByEmail[(x.sup.email || '').toLowerCase()]));
+            const searchTerm = rfqSupplierSearch.trim().toLowerCase();
+            const searchedSuppliers = searchTerm
+              ? evaluatedSuppliers.filter(({ sup }) =>
+                  [sup.name, sup.email, sup.contact_person, sup.fuel_grades, sup.ports]
+                    .some((value) => (value || '').toLowerCase().includes(searchTerm))
+                )
+              : evaluatedSuppliers;
+            const allSelectableSuppliers = searchedSuppliers.filter(
+              ({ sup, match }) => match.validEmail && !alreadySentByEmail[(sup.email || '').toLowerCase()]
+            );
+            const visibleSuppliers = showAllRfqSuppliers || searchTerm
+              ? searchedSuppliers
+              : searchedSuppliers.filter((x) => x.match.recommended || rfqSupplierEmails.includes(x.sup.email) || Boolean(alreadySentByEmail[(x.sup.email || '').toLowerCase()]));
             const gradeCount = draftPreview.gradeLines.length;
             return (
               <div className="max-w-5xl bg-white rounded-xl border border-slate-200 p-6 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
                   <div>
+                    <button
+                      type="button"
+                      onClick={() => openEnquiryDetails(selectedEnquiry)}
+                      className="mb-2 inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" /> Back to Enquiry
+                    </button>
                     <h2 className="text-lg font-bold text-slate-900">Prepare &amp; Dispatch Real Supplier RFQ</h2>
                     <p className="text-xs text-slate-500">
                       For {selectedEnquiry.id} • {selectedEnquiry.vessel_name || 'TBN'} ({selectedEnquiry.port}) • One email containing{' '}
@@ -5265,6 +5441,14 @@ export default function MaritimeDesk() {
                         </button>
                         <button
                           type="button"
+                          onClick={() => setRfqSupplierEmails(allSelectableSuppliers.map(({ sup }) => sup.email))}
+                          disabled={allSelectableSuppliers.length === 0}
+                          className="px-2.5 py-1 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 disabled:opacity-50 disabled:cursor-not-allowed text-[11px] font-semibold"
+                        >
+                          Select All ({allSelectableSuppliers.length})
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => {
                             const recEmails = evaluatedSuppliers
                               .filter((x) => x.match.recommended && !alreadySentByEmail[(x.sup.email || '').toLowerCase()])
@@ -5285,11 +5469,35 @@ export default function MaritimeDesk() {
                       </div>
                     )}
                   </div>
+                  {suppliers.length > 0 && (
+                    <div className="relative mb-3">
+                      <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                      <input
+                        type="search"
+                        value={rfqSupplierSearch}
+                        onChange={(e) => setRfqSupplierSearch(e.target.value)}
+                        placeholder="Search suppliers by name, email, grade, or port..."
+                        aria-label="Search suppliers"
+                        className="w-full border border-slate-300 rounded-lg pl-9 pr-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+                  )}
                   {suppliers.length === 0 ? (
                     <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-center justify-between">
                       <span>No suppliers registered yet. Add your real supplier email (e.g. lakshmidurga0519@gmail.com) first.</span>
                       <button onClick={() => navigateTab('suppliers')} className="px-3 py-1.5 bg-slate-900 text-white rounded-lg font-medium">
                         + Add Suppliers
+                      </button>
+                    </div>
+                  ) : visibleSuppliers.length === 0 && searchTerm ? (
+                    <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 flex items-center justify-between gap-2">
+                      <span>No suppliers match “{rfqSupplierSearch}”.</span>
+                      <button
+                        type="button"
+                        onClick={() => setRfqSupplierSearch('')}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white font-semibold hover:bg-slate-100"
+                      >
+                        Clear search
                       </button>
                     </div>
                   ) : visibleSuppliers.length === 0 ? (
@@ -5773,7 +5981,7 @@ export default function MaritimeDesk() {
                                     (reqGradesForScope.size > 0 && !reqGradesForScope.has(grp.grade));
                                   const delta =
                                     grp.lowestQuote && numericCost > 0 && !isLowest
-                                      ? (numericCost - Number(grp.lowestQuote.quoted_price_mt)).toFixed(2)
+                                      ? (quoteToUsd(q) - quoteToUsd(grp.lowestQuote)).toFixed(2)
                                       : null;
 
                                   return (
@@ -5862,7 +6070,7 @@ export default function MaritimeDesk() {
                                         )}
                                         {delta && Number(delta) > 0 && (
                                           <div className="text-[10px] text-amber-700 font-semibold mt-0.5">
-                                            +{q.currency} {delta}/MT vs lowest
+                                            +USD {delta}/MT vs lowest
                                           </div>
                                         )}
                                       </td>
@@ -6064,7 +6272,9 @@ export default function MaritimeDesk() {
                           onClick={() => {
                             setForm({ ...createDefaultEnquiryForm(), ...d.form });
                             setProductRows(d.productRows?.length ? d.productRows : createDefaultProductRows());
+                            setCreateEnquiryAttempted(false);
                             setEditingDraftId(d.id);
+                            setEditingEnquiryId(null);
                             navigateTab('new-enquiry');
                           }}
                           className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium"
@@ -6177,6 +6387,7 @@ export default function MaritimeDesk() {
                                   setProductRows(createDefaultProductRows());
                                   setSelectedEmail(null);
                                   setEditingDraftId(null);
+                                  setCreateEnquiryAttempted(false);
                                   navigateTab('new-enquiry');
                                 }}
                                 className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-medium"
@@ -6883,9 +7094,10 @@ export default function MaritimeDesk() {
                         {offerModal.acceptedQuotes.map((aq) => {
                           const g = normalizeQuoteGrade(aq);
                           const aqCost = Number(aq.quoted_price_mt || 0);
+                          const convertedAqCost = convertCurrency(aqCost, aq.currency, offerModal.enquiry.currency);
                           const rawVal = offerModal.gradeSellingPrices?.[aq.id] ?? '';
                           const parsedVal = Number(rawVal);
-                          const gMargin = rawVal !== '' && Number.isFinite(parsedVal) ? parsedVal - aqCost : null;
+                          const gMargin = rawVal !== '' && Number.isFinite(parsedVal) ? parsedVal - convertedAqCost : null;
                           return (
                             <div key={aq.id} className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-center p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs">
                               <div>
@@ -6895,10 +7107,15 @@ export default function MaritimeDesk() {
                               <div>
                                 <div className="text-[10px] uppercase text-slate-500 font-semibold">Supplier Cost</div>
                                 <div className="font-bold text-emerald-700 text-sm">{aq.currency} {aqCost.toFixed(2)}/MT</div>
+                                {(aq.currency || 'USD').toUpperCase() !== (offerModal.enquiry.currency || 'USD').toUpperCase() && (
+                                  <div className="text-[10px] text-slate-500">
+                                    ≈ {offerModal.enquiry.currency} {convertedAqCost.toFixed(2)}/MT
+                                  </div>
+                                )}
                               </div>
                               <div>
                                 <label className="block text-[10px] uppercase text-blue-700 font-bold mb-0.5">
-                                  Selling Price ({aq.currency}/MT) *
+                                  Selling Price ({offerModal.enquiry.currency}/MT) *
                                 </label>
                                 <input
                                   type="number"
@@ -6912,7 +7129,10 @@ export default function MaritimeDesk() {
                                       const nextGradeMap = { ...(prev.gradeSellingPrices || {}), [aq.id]: val };
                                       const primaryId = prev.acceptedQuoteId || prev.acceptedQuotes?.[0]?.id;
                                       const nextPrimary = primaryId === aq.id ? val : prev.offer_price_mt;
-                                      const primaryCost = Number(prev.cost_price_mt || 0);
+                                      const primaryQuote = prev.acceptedQuotes?.find((quote) => quote.id === primaryId);
+                                      const primaryCost = primaryQuote
+                                        ? convertCurrency(primaryQuote.quoted_price_mt, primaryQuote.currency, prev.enquiry.currency)
+                                        : Number(prev.cost_price_mt || 0);
                                       const nextMargin =
                                         nextPrimary !== '' && Number.isFinite(Number(nextPrimary))
                                           ? (Number(nextPrimary) - primaryCost).toFixed(2)
@@ -6939,7 +7159,7 @@ export default function MaritimeDesk() {
                               <div className="text-right">
                                 <div className="text-[10px] uppercase text-slate-500 font-semibold">Your Margin / MT</div>
                                 <div className={`font-bold text-sm ${gMargin == null ? 'text-slate-400' : gMargin >= 0 ? 'text-blue-700' : 'text-red-600'}`}>
-                                  {gMargin == null ? '—' : `${gMargin >= 0 ? '+' : ''}${aq.currency} ${gMargin.toFixed(2)}`}
+                                  {gMargin == null ? '—' : `${gMargin >= 0 ? '+' : ''}${offerModal.enquiry.currency} ${gMargin.toFixed(2)}`}
                                 </div>
                               </div>
                             </div>
@@ -7303,7 +7523,7 @@ export default function MaritimeDesk() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Margin / MT ({reviewQuoteModal.currency || 'USD'})</label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Margin / MT ({getQuoteEnquiryCurrency(reviewQuoteModal.quote)})</label>
                 <input
                   type="number"
                   step="0.5"

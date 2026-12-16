@@ -204,6 +204,23 @@ DEFAULT_EXCLUDE_SENDERS = (
     "indeed, naukri, newsletter, marketing"
 )
 
+CURRENCY_TO_USD_RATE = {
+    "USD": 1.0,
+    "EUR": 1.08,
+    "SGD": 0.74,
+    "INR": 0.012,
+    "AED": 0.272,
+    "GBP": 1.27,
+}
+
+
+def _convert_currency_amount(amount: float, from_currency: str, to_currency: str) -> float:
+    source = (from_currency or "USD").strip().upper()
+    target = (to_currency or "USD").strip().upper()
+    if source not in CURRENCY_TO_USD_RATE or target not in CURRENCY_TO_USD_RATE:
+        raise ValueError(f"Unsupported currency conversion: {source} to {target}")
+    return round(float(amount) * CURRENCY_TO_USD_RATE[source] / CURRENCY_TO_USD_RATE[target], 4)
+
 
 SEED_DEFAULT_PASSWORD = os.getenv("SEED_DEFAULT_PASSWORD", "ChangeMe!2026")
 SEED_ACCOUNTS = [
@@ -784,6 +801,45 @@ def init_db():
             """
         )
 
+        # Repair unoffered acceptances saved before supplier cost was converted to enquiry currency.
+        cur.execute(
+            """
+            SELECT e.id AS enquiry_id, e.currency AS enquiry_currency, e.offer_sent_at,
+                   sq.id AS quote_id, sq.quoted_price_mt, sq.currency AS quote_currency,
+                   sq.margin_per_mt, sq.selling_price_mt
+            FROM supplier_quotes sq
+            JOIN rfqs r ON r.id = sq.rfq_id
+            JOIN enquiries e ON e.id = r.enquiry_id
+            WHERE sq.status = 'ACCEPTED'
+              AND e.offer_sent_at IS NULL
+            ORDER BY sq.received_at ASC
+            """
+        )
+        reconciled_enquiries = set()
+        for accepted in cur.fetchall():
+            quote_currency = accepted.get("quote_currency") or "USD"
+            enquiry_currency = accepted.get("enquiry_currency") or "USD"
+            quote_price = float(accepted.get("quoted_price_mt") or 0.0)
+            margin = float(accepted.get("margin_per_mt") or 0.0)
+            selling_price = accepted.get("selling_price_mt")
+            converted_cost = _convert_currency_amount(quote_price, quote_currency, enquiry_currency)
+
+            if quote_currency.strip().upper() != enquiry_currency.strip().upper() and selling_price is not None:
+                previous_auto_price = quote_price + margin
+                if abs(float(selling_price) - previous_auto_price) < 0.0001:
+                    selling_price = round(converted_cost + margin, 4)
+                    cur.execute(
+                        "UPDATE supplier_quotes SET selling_price_mt = %s WHERE id = %s",
+                        (selling_price, accepted["quote_id"]),
+                    )
+
+            if accepted["enquiry_id"] not in reconciled_enquiries:
+                cur.execute(
+                    "UPDATE enquiries SET cost_price_mt = %s, selling_price_mt = %s WHERE id = %s",
+                    (converted_cost, selling_price, accepted["enquiry_id"]),
+                )
+                reconciled_enquiries.add(accepted["enquiry_id"])
+
         cur.execute("SELECT COUNT(*) AS cnt FROM email_filter_rules")
         if cur.fetchone()["cnt"] == 0:
             cur.execute(
@@ -832,14 +888,32 @@ def get_filter_rules(cur) -> dict:
     return dict(row)
 
 
-def is_relevant_bunker_email(sender_email: str, subject: str, body: str, rules: dict) -> bool:
+CUSTOMER_INQUIRY_PATTERN = re.compile(
+    r"\b(?:bunker\s+(?:supply\s+)?inquir(?:y|ies)|fuel\s+inquir(?:y|ies)|new\s+inquir(?:y|ies)|"
+    r"urgent\s+(?:fuel|bunker)\s+inquir(?:y|ies)|please\s+(?:advise|submit|provide|send)?\s*"
+    r"(?:your\s+)?(?:best\s+)?quote|kindly\s+quote)\b",
+    re.IGNORECASE,
+)
+
+
+def is_relevant_bunker_email(
+    sender_email: str,
+    subject: str,
+    body: str,
+    rules: dict,
+    known_customer: bool = False,
+) -> bool:
     subj_s = (subject or "").strip()
     sender_l = (sender_email or "").lower()
     full_text = f"{subj_s}\n{body or ''}"
     full_lower = full_text.lower()
 
     # Ignore outbound RFQ echoes and orphaned supplier RFQ replies
-    if re.search(r"^(?:(?:re|fw|fwd):\s*)*RFQ\s*\[RFQ-\d{4}-\d+\]", subj_s, re.IGNORECASE):
+    if (
+        re.search(r"^(?:(?:re|fw|fwd):\s*)*RFQ\s*\[RFQ-\d{4}-\d+\]", subj_s, re.IGNORECASE)
+        and not CUSTOMER_INQUIRY_PATTERN.search(full_text)
+        and not known_customer
+    ):
         return False
 
     exclude_senders = [s.strip().lower() for s in (rules.get("exclude_senders") or "").split(",") if s.strip()]
@@ -996,7 +1070,7 @@ def extract_clean_reply(body: str) -> str:
 
 
 def _normalize_currency(sym: Optional[str]) -> str:
-    s = (sym or "").strip().upper()
+    s = (sym or "").strip().upper().rstrip(".")
     if s in ("$", "USD", "US$"):
         return "USD"
     if s in ("€", "EUR"):
@@ -1015,6 +1089,20 @@ def parse_supplier_quote_details(clean_reply: str, default_grade: str) -> dict:
     clean_reply = re.sub(r"\b(?:us\s*)?dollars?\b", "USD", clean_reply or "", flags=re.IGNORECASE)
     clean_reply = re.sub(r"\beuros?\b", "EUR", clean_reply, flags=re.IGNORECASE)
     clean_reply = re.sub(r"\brupees?\b", "INR", clean_reply, flags=re.IGNORECASE)
+    clean_reply = re.sub(r"(?<!\w)Rs\.?(?!\w)|₹", "INR", clean_reply, flags=re.IGNORECASE)
+    inr_amount = r"(?:\d{1,3}(?:,\d{2,3})+|\d{1,6})(?:\.\d{1,2})?"
+    clean_reply = re.sub(
+        rf"\bINR\s*({inr_amount})",
+        lambda m: f"INR {m.group(1).replace(',', '')}",
+        clean_reply,
+        flags=re.IGNORECASE,
+    )
+    clean_reply = re.sub(
+        rf"({inr_amount})\s*INR\b",
+        lambda m: f"INR {m.group(1).replace(',', '')}",
+        clean_reply,
+        flags=re.IGNORECASE,
+    )
     # Strip RFQ/IMO identifiers and dates/times before numeric price matching
     sanitized = re.sub(r"RFQ-\d{4}-[A-Z0-9]+", " ", clean_reply, flags=re.IGNORECASE)
     sanitized = re.sub(r"\bIMO[:\s#]*\d{7}\b", " ", sanitized, flags=re.IGNORECASE)
@@ -1034,7 +1122,11 @@ def parse_supplier_quote_details(clean_reply: str, default_grade: str) -> dict:
     )
 
     # Detect overall stated currency
-    curr_m = re.search(r"\b(USD|EUR|SGD|INR|AED)\b|(\$|€)", clean_reply, re.IGNORECASE)
+    curr_m = re.search(
+        r"\b(USD|EUR|SGD|INR|AED)\b|(\$|€)",
+        clean_reply,
+        re.IGNORECASE,
+    )
     detected_currency = _normalize_currency(curr_m.group(1) or curr_m.group(2)) if curr_m else "USD"
 
     # Strip spec/percentage/validity digits before scanning grade or fallback prices
@@ -1046,19 +1138,19 @@ def parse_supplier_quote_details(clean_reply: str, default_grade: str) -> dict:
     sanitized_specs_removed = re.sub(r"\b\d{1,3}\s*(?:hrs?|hours?|days?|mins?|minutes?)\b", " ", sanitized_specs_removed, flags=re.IGNORECASE)
     # Normalize "USD 565 MT" / "$565Mt" / "500$" / "565 USD/MT" to preserve price tokens while removing raw qty "150 MT"
     grade_scan_text = re.sub(
-        r"\b(USD|EUR|SGD|INR|AED)\s*(\d{1,4}(?:\.\d{1,2})?)\s*MT\b",
+        r"\b(USD|EUR|SGD|INR|AED)\s*(\d{1,6}(?:\.\d{1,2})?)\s*MT\b",
         r"\1 \2/MT",
         sanitized_specs_removed,
         flags=re.IGNORECASE,
     )
     grade_scan_text = re.sub(
-        r"(\$|€)\s*(\d{1,4}(?:\.\d{1,2})?)\s*MT\b",
+        r"(\$|€)\s*(\d{1,6}(?:\.\d{1,2})?)\s*MT\b",
         r"\1\2/MT",
         grade_scan_text,
         flags=re.IGNORECASE,
     )
     grade_scan_text = re.sub(
-        r"\b(\d{1,4}(?:\.\d{1,2})?)[ \t]*(USD|EUR|SGD|INR|AED|\$|€)(?:[ \t]*/?[ \t]*MT\b)?",
+        r"\b(\d{1,6}(?:\.\d{1,2})?)[ \t]*(USD|EUR|SGD|INR|AED|\$|€)(?:[ \t]*/?[ \t]*MT\b)?",
         r"\2 \1/MT ",
         grade_scan_text,
         flags=re.IGNORECASE,
@@ -1072,7 +1164,7 @@ def parse_supplier_quote_details(clean_reply: str, default_grade: str) -> dict:
 
     # 1. Extract grade-specific prices in any common ordering (before or after grade, multi-line or inline)
     price_pat = re.compile(
-        r"(USD|EUR|SGD|INR|AED|\$|€)?\s*(\d{1,4}(?:\.\d{1,2})?)\s*(USD|EUR|SGD|INR|AED|\$|€)?",
+        r"(USD|EUR|SGD|INR|AED|\$|€)?\s*(\d{1,6}(?:\.\d{1,2})?)\s*(USD|EUR|SGD|INR|AED|\$|€)?",
         re.IGNORECASE,
     )
     grade_tokens = list(re.finditer(r"\b(VLSFO|HSFO|LSMGO|ULSFO|MGO)\b", grade_scan_text, re.IGNORECASE))
@@ -1085,7 +1177,8 @@ def parse_supplier_quote_details(clean_reply: str, default_grade: str) -> dict:
         for pm in price_pat.finditer(fragment):
             val = float(pm.group(2))
             cur_sym = pm.group(1) or pm.group(3)
-            if (cur_sym and 0 < val <= 10000) or (not cur_sym and 50 <= val <= 10000):
+            max_price = 1_000_000 if _normalize_currency(cur_sym) == "INR" else 10_000
+            if (cur_sym and 0 < val <= max_price) or (not cur_sym and 50 <= val <= 10000):
                 if cur_sym:
                     currency_tagged.append((val, cur_sym))
                 else:
@@ -1150,13 +1243,13 @@ def parse_supplier_quote_details(clean_reply: str, default_grade: str) -> dict:
 
     # Extract offered quantity in MT (prioritize explicit offered/available labels over required/requested quantities)
     qty_scan_text = re.sub(
-        r"(?:USD|EUR|SGD|INR|AED|\$|€)\s*\d{1,4}(?:\.\d{1,2})?(?:\s*/?\s*MT)?",
+        r"(?:USD|EUR|SGD|INR|AED|\$|€)\s*\d{1,6}(?:\.\d{1,2})?(?:\s*/?\s*MT)?",
         " ",
         clean_reply,
         flags=re.IGNORECASE,
     )
     qty_scan_text = re.sub(
-        r"\b\d{1,4}(?:\.\d{1,2})?\s*(?:USD|EUR|SGD|INR|AED|\$|€)(?:\s*/?\s*MT)?",
+        r"\b\d{1,6}(?:\.\d{1,2})?\s*(?:USD|EUR|SGD|INR|AED|\$|€)(?:\s*/?\s*MT)?",
         " ",
         qty_scan_text,
         flags=re.IGNORECASE,
@@ -1226,7 +1319,7 @@ def parse_supplier_quote_details(clean_reply: str, default_grade: str) -> dict:
         primary_grade = first_g
     else:
         explicit_price = re.search(
-            r"(USD|EUR|SGD|INR|AED|\$|€)\s*(\d{1,4}(?:\.\d{1,2})?)|(\d{1,4}(?:\.\d{1,2})?)\s*(?:/\s*MT|PMT|per\s*MT)",
+            r"(USD|EUR|SGD|INR|AED|\$|€)\s*(\d{1,6}(?:\.\d{1,2})?)|(\d{1,6}(?:\.\d{1,2})?)\s*(?:/\s*MT|PMT|per\s*MT)",
             sanitized_specs_removed,
             re.IGNORECASE,
         )
@@ -1234,7 +1327,8 @@ def parse_supplier_quote_details(clean_reply: str, default_grade: str) -> dict:
             if explicit_price.group(1):
                 detected_currency = _normalize_currency(explicit_price.group(1))
             val = float(explicit_price.group(2) or explicit_price.group(3))
-            if 0 < val <= 10000:
+            max_price = 1_000_000 if detected_currency == "INR" else 10_000
+            if 0 < val <= max_price:
                 quoted_price = val
         else:
             # Strip quantity mentions like "300 MT" or "250-300 MT" before standalone price fallback
@@ -1435,11 +1529,12 @@ def _find_rfq_for_reply(
                 SELECT r.*
                 FROM rfqs r
                 JOIN rfq_suppliers rs ON rs.rfq_id = r.id
-                WHERE rs.smtp_message_id = ANY(%s){owner_filter_r}
+                WHERE rs.smtp_message_id = ANY(%s)
+                  AND LOWER(rs.supplier_email) = LOWER(%s){owner_filter_r}
                 ORDER BY r.created_at DESC
                 LIMIT 1
                 """,
-                (cleaned_refs, *owner_params),
+                (cleaned_refs, sender_email, *owner_params),
             )
             row = cur.fetchone()
             if row:
@@ -1448,14 +1543,21 @@ def _find_rfq_for_reply(
     # 2. Explicit RFQ-YYYY-NNNN reference
     rfq_match = re.search(r"(RFQ-\d{4}-[A-Z0-9]+)", full_text, re.IGNORECASE)
     if rfq_match:
-        cur.execute(f"SELECT * FROM rfqs r WHERE r.id = %s{owner_filter_r}", (rfq_match.group(1).upper(), *owner_params))
+        cur.execute(
+            f"""
+            SELECT r.*
+            FROM rfqs r
+            JOIN rfq_suppliers rs ON rs.rfq_id = r.id
+            WHERE r.id = %s
+              AND LOWER(rs.supplier_email) = LOWER(%s){owner_filter_r}
+            """,
+            (rfq_match.group(1).upper(), sender_email, *owner_params),
+        )
         row = cur.fetchone()
         if row:
             return row, False
 
-    text_lower = full_text.lower()
-
-    # 3. Explicit ENQ-YYYY-NNNN reference: match supplier on that enquiry, or unique RFQ under that ENQ
+    # 3. Explicit ENQ-YYYY-NNNN reference: match only an RFQ sent to this supplier
     enq_match = re.search(r"(ENQ-\d{4}-[A-Z0-9]+)", full_text, re.IGNORECASE)
     if enq_match:
         enq_id = enq_match.group(1).upper()
@@ -1474,15 +1576,6 @@ def _find_rfq_for_reply(
         row = cur.fetchone()
         if row:
             return row, False
-        cur.execute(
-            f"SELECT * FROM rfqs r WHERE r.enquiry_id = %s{owner_filter_r} ORDER BY r.created_at DESC LIMIT 2",
-            (enq_id, *owner_params),
-        )
-        enq_rfqs = cur.fetchall()
-        if len(enq_rfqs) == 1:
-            return enq_rfqs[0], False
-        if len(enq_rfqs) > 1:
-            return enq_rfqs[0], True
 
     # Strict matching: do not auto-attach replies lacking an RFQ/ENQ Ref ID or In-Reply-To thread
     return None, False
@@ -1655,10 +1748,28 @@ def parse_and_route_incoming_email(
             print(f"[{email_status}] {sender_email} -> {enq_id}")
             return ret_code
 
-        # 1. Check if this is a Supplier Reply strictly matched by Ref ID (RFQ/ENQ) or In-Reply-To thread
-        rfq_row, is_ambiguous = _find_rfq_for_reply(cur, sender_email, subject, full_text, in_reply_to_ids, scope_owner or None)
-
         clean_reply = extract_clean_reply(body)
+        cur.execute(
+            """
+            SELECT 1 FROM customers WHERE LOWER(email) = LOWER(%s) AND COALESCE(email, '') <> ''
+            UNION ALL
+            SELECT 1 FROM enquiries
+            WHERE LOWER(contact_email) = LOWER(%s)
+              AND COALESCE(contact_email, '') <> ''
+              AND (%s = '' OR LOWER(COALESCE(owner_email, '')) = LOWER(%s))
+            LIMIT 1
+            """,
+            (sender_email, sender_email, scope_owner, scope_owner),
+        )
+        is_known_customer = bool(cur.fetchone())
+
+        # 1. Check if this is a Supplier Reply strictly matched by Ref ID (RFQ/ENQ) or In-Reply-To thread
+        rfq_row, is_ambiguous = (
+            (None, False)
+            if is_known_customer
+            else _find_rfq_for_reply(cur, sender_email, subject, full_text, in_reply_to_ids, scope_owner or None)
+        )
+
         default_parse_grade = rfq_row["fuel_grade"] if rfq_row else "VLSFO"
         parsed = parse_supplier_quote_details(clean_reply, default_parse_grade)
 
@@ -1678,23 +1789,19 @@ def parse_and_route_incoming_email(
         is_reply_subj = bool(re.match(r"^\s*re\s*:", subject or "", re.IGNORECASE))
         is_fwd_subj = bool(re.match(r"^\s*(?:fw|fwd)\s*:", subject or "", re.IGNORECASE))
         is_firm_offer_reply = bool(re.search(r"Firm\s+Bunker\s+Offer\s*\[ENQ-\d{4}-[A-Z0-9]+\]", subject or "", re.IGNORECASE))
+        inquiry_text = f"{subject or ''}\n{clean_reply}"
         is_inquiry_like = bool(
             is_fwd_subj
-            or re.search(
-                r"\b(?:bunker\s+(?:supply\s+)?inquir(?:y|ies)|fuel\s+inquir(?:y|ies)|new\s+inquir(?:y|ies)|urgent\s+(?:fuel|bunker)\s+inquir(?:y|ies)|please\s+(?:advise|submit|provide|send)?\s*(?:your\s+)?(?:best\s+)?quote|kindly\s+quote)\b",
-                subject or "",
-                re.IGNORECASE,
-            )
-            or (not is_reply_subj and re.search(r"\b(?:inquir(?:y|ies)|enquir(?:y|ies))\b", subject or "", re.IGNORECASE))
+            or CUSTOMER_INQUIRY_PATTERN.search(inquiry_text)
+            or (not is_reply_subj and re.search(r"\b(?:inquir(?:y|ies)|enquir(?:y|ies))\b", inquiry_text, re.IGNORECASE))
         )
         unlinked_supplier_reply = bool(
             not rfq_row
+            and not is_known_customer
             and not is_firm_offer_reply
             and not is_inquiry_like
-            and (
-                (is_known_supplier and (is_reply_subj or parsed["quoted_price_mt"] > 0 or bool(pdf_atts)))
-                or (is_reply_subj and parsed["quoted_price_mt"] > 0)
-            )
+            and is_known_supplier
+            and (is_reply_subj or parsed["quoted_price_mt"] > 0 or bool(pdf_atts))
         )
 
         if rfq_row or unlinked_supplier_reply:
@@ -1863,7 +1970,7 @@ def parse_and_route_incoming_email(
 
         # 2. Otherwise check if it is a relevant Customer Bunker Enquiry using keyword filter rules
         rules = get_filter_rules(cur)
-        if is_relevant_bunker_email(sender_email, subject, body, rules):
+        if is_relevant_bunker_email(sender_email, subject, clean_reply, rules, is_known_customer):
             record_owner = scope_owner or (active_mb or GMAIL_USER).strip().lower()
             cur.execute(
                 """
@@ -3798,9 +3905,11 @@ def _reconcile_enquiry_after_rfq_or_quote_change(cur, enquiry_id: Optional[str])
         return
     cur.execute(
         """
-        SELECT sq.supplier_name, sq.fuel_grade, sq.quoted_price_mt, sq.selling_price_mt
+        SELECT sq.supplier_name, sq.fuel_grade, sq.quoted_price_mt, sq.currency,
+               sq.selling_price_mt, e.currency AS enquiry_currency
         FROM supplier_quotes sq
         JOIN rfqs r ON r.id = sq.rfq_id
+        JOIN enquiries e ON e.id = r.enquiry_id
         WHERE r.enquiry_id = %s AND sq.status = 'ACCEPTED'
         ORDER BY sq.received_at ASC
         """,
@@ -3823,7 +3932,16 @@ def _reconcile_enquiry_after_rfq_or_quote_change(cur, enquiry_id: Optional[str])
                 status = CASE WHEN offer_sent_at IS NOT NULL THEN status ELSE 'Cost & Offer Ready' END
             WHERE id = %s
             """,
-            (", ".join(unique_suppliers), primary["quoted_price_mt"], primary["selling_price_mt"], enquiry_id),
+            (
+                ", ".join(unique_suppliers),
+                _convert_currency_amount(
+                    float(primary["quoted_price_mt"] or 0.0),
+                    primary.get("currency") or "USD",
+                    primary.get("enquiry_currency") or "USD",
+                ),
+                primary["selling_price_mt"],
+                enquiry_id,
+            ),
         )
         return
 
@@ -3883,7 +4001,6 @@ def update_quote_details(quote_id: str, req: QuoteDetailsUpdate, user: dict = De
         new_validity = req.validity if req.validity is not None else (q["validity"] or "")
         new_terms = req.terms if req.terms is not None else (q["terms"] or "")
         new_margin = req.margin_per_mt if req.margin_per_mt is not None else (q["margin_per_mt"] or 0.0)
-        new_selling = float(new_price or 0.0) + float(new_margin or 0.0)
         new_qty = req.offered_qty_mt if req.offered_qty_mt is not None else q.get("offered_qty_mt")
         if new_qty is not None and float(new_qty) < 0:
             raise HTTPException(status_code=400, detail="Offered quantity cannot be negative.")
@@ -3891,12 +4008,14 @@ def update_quote_details(quote_id: str, req: QuoteDetailsUpdate, user: dict = De
 
         cur.execute("SELECT fuel_grade, min_qty, enquiry_id FROM rfqs WHERE id = %s", (target_rfq_id,))
         rfq_info = cur.fetchone()
+        enquiry_currency = new_currency
         expected_grades = {g.upper() for g in _split_csv_tokens(rfq_info.get("fuel_grade") if rfq_info else "")}
         req_min = float(rfq_info["min_qty"] or 0) if rfq_info else 0.0
         if rfq_info and rfq_info.get("enquiry_id"):
-            cur.execute("SELECT fuel_grade, product_lines_json FROM enquiries WHERE id = %s", (rfq_info["enquiry_id"],))
+            cur.execute("SELECT fuel_grade, product_lines_json, currency FROM enquiries WHERE id = %s", (rfq_info["enquiry_id"],))
             enq_row = cur.fetchone()
             if enq_row:
+                enquiry_currency = (enq_row.get("currency") or "USD").strip().upper()
                 for g in _split_csv_tokens(enq_row.get("fuel_grade")):
                     expected_grades.add(g.upper())
                 if enq_row.get("product_lines_json"):
@@ -3910,6 +4029,10 @@ def update_quote_details(quote_id: str, req: QuoteDetailsUpdate, user: dict = De
                                 req_min = float(pl["min_qty"])
                     except Exception:
                         pass
+        new_selling = round(
+            _convert_currency_amount(float(new_price or 0.0), new_currency, enquiry_currency) + float(new_margin or 0.0),
+            4,
+        )
 
         wrong_grade_now = bool(expected_grades and new_grade.split(",")[0].strip().upper() not in expected_grades)
         raw_att = q.get("attachment_summary") or ""
@@ -4004,9 +4127,16 @@ def accept_supplier_quote(req: AcceptQuoteRequest, user: dict = Depends(require_
             raise HTTPException(status_code=400, detail="Assign an RFQ Reference ID via Review before accepting this quote.")
 
         rfq = _assert_record_owner(cur, "rfqs", quote["rfq_id"], user["email"], "RFQ")
-        cost_price = quote["quoted_price_mt"]
+        quote_currency = (quote.get("currency") or "USD").strip().upper()
+        enquiry_currency = quote_currency
+        if rfq.get("enquiry_id"):
+            cur.execute("SELECT currency FROM enquiries WHERE id = %s", (rfq["enquiry_id"],))
+            enquiry_row = cur.fetchone()
+            if enquiry_row:
+                enquiry_currency = (enquiry_row.get("currency") or "USD").strip().upper()
+        cost_price = _convert_currency_amount(float(quote.get("quoted_price_mt") or 0.0), quote_currency, enquiry_currency)
         margin = float(req.margin_per_mt or 0.0)
-        selling_price = cost_price + margin
+        selling_price = round(cost_price + margin, 4)
         quote_grade = (quote.get("fuel_grade") or (rfq.get("fuel_grade") if rfq else "") or "VLSFO").split(",")[0].strip().upper()
 
         expected_grades = {g.upper() for g in _split_csv_tokens(rfq.get("fuel_grade") if rfq else "")}
@@ -4082,6 +4212,7 @@ def accept_supplier_quote(req: AcceptQuoteRequest, user: dict = Depends(require_
             "cost_price_mt": cost_price,
             "margin_per_mt": margin,
             "selling_price_mt": selling_price,
+            "currency": enquiry_currency,
         }
     finally:
         conn.close()
@@ -4236,11 +4367,15 @@ def send_offer_to_customer(enquiry_id: str, req: SendOfferRequest, user: dict = 
                 qid = go.get("quote_id")
                 if not qid or go.get("offer_price_mt") is None:
                     continue
-                cur.execute("SELECT quoted_price_mt FROM supplier_quotes WHERE id = %s", (qid,))
+                cur.execute("SELECT quoted_price_mt, currency FROM supplier_quotes WHERE id = %s", (qid,))
                 qrow = cur.fetchone()
                 if qrow:
                     g_offer = float(go["offer_price_mt"])
-                    g_cost = float(qrow["quoted_price_mt"] or 0.0)
+                    g_cost = _convert_currency_amount(
+                        float(qrow["quoted_price_mt"] or 0.0),
+                        qrow.get("currency") or "USD",
+                        enq.get("currency") or "USD",
+                    )
                     g_margin = round(g_offer - g_cost, 4)
                     cur.execute(
                         "UPDATE supplier_quotes SET margin_per_mt = %s, selling_price_mt = %s WHERE id = %s",
