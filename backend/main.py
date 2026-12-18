@@ -1,4 +1,5 @@
 import base64
+import binascii
 import csv
 import hashlib
 import hmac
@@ -14,6 +15,8 @@ import email
 import imaplib
 import smtplib
 import threading
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
@@ -193,7 +196,9 @@ def to_local_iso_from_utc_naive(ts: Optional[str]) -> Optional[str]:
 
 DEFAULT_INCLUDE_KEYWORDS = (
     "bunker, bunkering, vlsfo, hsfo, lsmgo, ulsfo, mgo, marine gasoil, "
-    "fuel oil, bunker stem, bunker enquiry, bunker inquiry"
+    "fuel oil, bunker stem, bunker enquiry, bunker inquiry, "
+    "lng, biofuel, b24, b30, bdn, bunker delivery, bunker order, "
+    "credit terms, bunker invoice, marine fuel"
 )
 DEFAULT_EXCLUDE_KEYWORDS = (
     "unsubscribe, internship, hiring, job alert, careers, webinar, newsletter, "
@@ -272,6 +277,7 @@ SEED_PORTS = [
     ("Antwerp", "Belgium"),
     ("Jebel Ali", "UAE"),
     ("Chennai", "India"),
+    ("Hong Kong", "Hong Kong"),
 ]
 
 SEED_MARKET_PRICES = [
@@ -352,6 +358,10 @@ def seed_reference_data(cur):
                 """,
                 p,
             )
+    else:
+        cur.execute(
+            "INSERT INTO ports (name, country) VALUES ('Hong Kong', 'Hong Kong') ON CONFLICT (name) DO NOTHING"
+        )
 
     cur.execute("SELECT COUNT(*) AS cnt FROM market_prices")
     if cur.fetchone()["cnt"] == 0:
@@ -627,6 +637,12 @@ def init_db():
             ALTER TABLE emails ADD COLUMN IF NOT EXISTS has_attachments BOOLEAN DEFAULT FALSE;
             ALTER TABLE emails ADD COLUMN IF NOT EXISTS attachment_names TEXT DEFAULT '';
             ALTER TABLE emails ADD COLUMN IF NOT EXISTS owner_email TEXT DEFAULT '';
+            ALTER TABLE emails ADD COLUMN IF NOT EXISTS linked_enquiry_id TEXT DEFAULT '';
+            ALTER TABLE emails ADD COLUMN IF NOT EXISTS email_kind TEXT DEFAULT '';
+            ALTER TABLE emails ADD COLUMN IF NOT EXISTS email_category TEXT DEFAULT 'NEW_ENQUIRY';
+            ALTER TABLE emails ADD COLUMN IF NOT EXISTS priority TEXT DEFAULT 'Normal';
+            ALTER TABLE emails ADD COLUMN IF NOT EXISTS extracted_json TEXT DEFAULT '';
+            ALTER TABLE emails ADD COLUMN IF NOT EXISTS duplicate_of_id TEXT DEFAULT '';
 
             ALTER TABLE rfqs ADD COLUMN IF NOT EXISTS enquiry_revision INTEGER DEFAULT 1;
             ALTER TABLE rfqs ADD COLUMN IF NOT EXISTS dispatch_status TEXT DEFAULT 'SENT';
@@ -670,8 +686,15 @@ def init_db():
             ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS offer_terms TEXT DEFAULT '';
             ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS product_lines_json TEXT DEFAULT '';
             ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS revision INTEGER DEFAULT 1;
+            ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS revision_note TEXT DEFAULT '';
+            ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS revised_at TEXT DEFAULT '';
+            ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS revised_rfq_required BOOLEAN DEFAULT FALSE;
             ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS confirmed_at TEXT DEFAULT '';
             ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS confirmation_note TEXT DEFAULT '';
+            ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS priority TEXT DEFAULT 'Normal';
+            ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS enquiry_type TEXT DEFAULT 'New Bunker Enquiry';
+            ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS cancellation_requested BOOLEAN DEFAULT FALSE;
+            ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS cancellation_note TEXT DEFAULT '';
 
             CREATE TABLE IF NOT EXISTS enquiry_lines (
                 id SERIAL PRIMARY KEY,
@@ -925,7 +948,15 @@ def is_relevant_bunker_email(
         return False
 
     include_keywords = [k.strip().lower() for k in (rules.get("include_keywords") or "").split(",") if k.strip()]
-    has_keyword = any(re.search(rf"\b{re.escape(ik)}\b", full_lower) for ik in include_keywords)
+    builtin_maritime_terms = (
+        "bunker", "bunkering", "vlsfo", "hsfo", "lsmgo", "ulsfo", "mgo", "lng",
+        "biofuel", "b24", "b30", "bdn", "barge", "ex-pipe", "marine fuel",
+        "fuel availability", "credit terms", "certificate of quality", "off-spec",
+        "bunker delivery", "bunker order", "supply agreement",
+    )
+    has_keyword = any(re.search(rf"\b{re.escape(ik)}\b", full_lower) for ik in include_keywords) or any(
+        re.search(rf"\b{re.escape(bt)}\b", full_lower) for bt in builtin_maritime_terms
+    )
     has_imo_number = bool(re.search(r"\bIMO[:\s#]*\d{7}\b", full_text, re.IGNORECASE))
     return has_keyword or has_imo_number
 
@@ -949,6 +980,11 @@ def _extract_xlsx_text(raw_bytes: bytes) -> str:
                             vals = []
                             for c in row:
                                 ctype = c.attrib.get("t", "")
+                                if ctype == "inlineStr":
+                                    t_parts = [t.text for t in c.iter() if (t.tag.endswith("}t") or t.tag == "t") and t.text]
+                                    if t_parts:
+                                        vals.append("".join(t_parts))
+                                    continue
                                 vnode = next((ch for ch in c if ch.tag.endswith("}v") or ch.tag == "v"), None)
                                 if vnode is not None and vnode.text is not None:
                                     if ctype == "s" and vnode.text.isdigit() and int(vnode.text) < len(shared):
@@ -962,6 +998,40 @@ def _extract_xlsx_text(raw_bytes: bytes) -> str:
         return ""
 
 
+def _extract_pdf_text(raw_bytes: bytes) -> str:
+    """Extract readable text from PDF attachments using pypdf if installed or a lightweight stream fallback."""
+    if not raw_bytes:
+        return ""
+    try:
+        import pypdf  # type: ignore
+        reader = pypdf.PdfReader(io.BytesIO(raw_bytes))
+        pages = [(page.extract_text() or "").strip() for page in reader.pages[:15]]
+        txt = "\n".join(p for p in pages if p)
+        if txt:
+            return txt[:4000]
+    except Exception:
+        pass
+    try:
+        import zlib
+        chunks = []
+        for m in re.finditer(rb"stream\r?\n([\s\S]*?)\r?\nendstream", raw_bytes):
+            raw_stream = m.group(1)
+            for data in (raw_stream,):
+                try:
+                    data = zlib.decompress(raw_stream)
+                except Exception:
+                    pass
+                for tm in re.finditer(rb"\(([^()]{2,200})\)\s*Tj", data):
+                    s = tm.group(1).decode("latin-1", errors="ignore").strip()
+                    if s:
+                        chunks.append(s)
+        if chunks:
+            return " ".join(chunks)[:3000]
+    except Exception:
+        pass
+    return ""
+
+
 def extract_email_content_and_attachments(msg) -> tuple[str, str, list[str]]:
     plain_body = ""
     html_body = ""
@@ -973,6 +1043,8 @@ def extract_email_content_and_attachments(msg) -> tuple[str, str, list[str]]:
             content_type = (part.get_content_type() or "").lower()
             disposition = str(part.get("Content-Disposition") or "")
             filename = part.get_filename() or ""
+            if content_type in ("application/pdf", "application/x-pdf") and not filename:
+                filename = "attachment.pdf"
             if filename:
                 attachment_names.append(filename)
 
@@ -994,6 +1066,10 @@ def extract_email_content_and_attachments(msg) -> tuple[str, str, list[str]]:
                     xtxt = _extract_xlsx_text(payload)
                     if xtxt:
                         attachment_texts.append(f"[XLSX {filename}]\n{xtxt}")
+                elif fname_l.endswith(".pdf") or content_type in ("application/pdf", "application/x-pdf"):
+                    pdf_txt = _extract_pdf_text(payload)
+                    if pdf_txt:
+                        attachment_texts.append(f"[PDF {filename}]\n{pdf_txt}")
                 elif fname_l.endswith(".txt") and not plain_body:
                     attachment_texts.append(f"[TXT {filename}]\n" + payload.decode(errors="ignore")[:2000])
                 continue
@@ -1032,7 +1108,15 @@ def extract_email_body(msg) -> str:
 def extract_clean_reply(body: str) -> str:
     if not body:
         return ""
-    lines = body.splitlines()
+    # Preserve extracted attachment blocks ([PDF ...], [XLSX ...], [CSV ...], [TXT ...]) appended after email text
+    att_block = ""
+    raw_msg = body
+    att_m = re.search(r"(?:^|\n)\[(?:PDF|XLSX|CSV|TXT)\s+[^\]]+\][\s\S]*$", body)
+    if att_m:
+        att_block = body[att_m.start() :].strip()
+        raw_msg = body[: att_m.start()].strip()
+
+    lines = raw_msg.splitlines()
     kept = []
     for line in lines:
         s = line.strip()
@@ -1066,7 +1150,10 @@ def extract_clean_reply(body: str) -> str:
         cleaned,
         flags=re.IGNORECASE,
     ).strip()
-    return cleaned or body.strip()
+    msg_part = cleaned or raw_msg.strip()
+    if att_block:
+        return f"{msg_part}\n\n{att_block}".strip() if msg_part else att_block
+    return msg_part
 
 
 def _normalize_currency(sym: Optional[str]) -> str:
@@ -1345,9 +1432,12 @@ def parse_supplier_quote_details(clean_reply: str, default_grade: str) -> dict:
                     quoted_price = val
                     break
 
-    # Extract fuel grade if mentioned
-    grade_match = re.search(r"\b(VLSFO|HSFO|MGO|LSMGO|ULSFO)\b", clean_reply, re.IGNORECASE)
-    fuel_grade = grade_match.group(1).upper() if grade_match else (default_grade or primary_grade)
+    # Extract fuel grade: if a single priced grade was matched in grade_map, always bind to that grade
+    if len(grade_map) == 1:
+        fuel_grade = next(iter(grade_map.keys()))
+    else:
+        grade_match = re.search(r"\b(VLSFO|HSFO|MGO|LSMGO|ULSFO)\b", clean_reply, re.IGNORECASE)
+        fuel_grade = grade_match.group(1).upper() if grade_match else (default_grade or primary_grade)
 
     # Extract validity
     validity = ""
@@ -1412,10 +1502,13 @@ def _classify_customer_reply(clean_reply: str) -> str:
         re.IGNORECASE,
     ):
         return "REJECTED"
-    if re.search(
-        r"\b(?:revise|revised\s+price|revision|lower\s+(?:the\s+)?price|discount|too\s+high|too\s+expensive|counter[\s\-]?offer|better\s+price|can\s+you\s+(?:do|offer|match)|reduce\s+(?:the\s+)?price|review\s+(?:your\s+)?price)\b",
-        txt,
-        re.IGNORECASE,
+    if (
+        re.search(
+            r"\b(?:revise|revised\s+(?:price|qty|quantity|offer)|revision|lower\s+(?:the\s+)?price|discount|too\s+high|too\s+expensive|counter[\s\-]?offer|better\s+price|can\s+you\s+(?:do|offer|match)|reduce\s+(?:the\s+)?price|review\s+(?:your\s+)?price)\b",
+            txt,
+            re.IGNORECASE,
+        )
+        or _is_quantity_or_requirement_update_email("", txt)
     ):
         return "REVISION_REQUESTED"
     if re.search(
@@ -1543,6 +1636,7 @@ def _find_rfq_for_reply(
     # 2. Explicit RFQ-YYYY-NNNN reference
     rfq_match = re.search(r"(RFQ-\d{4}-[A-Z0-9]+)", full_text, re.IGNORECASE)
     if rfq_match:
+        rfq_ref_id = rfq_match.group(1).upper()
         cur.execute(
             f"""
             SELECT r.*
@@ -1551,13 +1645,30 @@ def _find_rfq_for_reply(
             WHERE r.id = %s
               AND LOWER(rs.supplier_email) = LOWER(%s){owner_filter_r}
             """,
-            (rfq_match.group(1).upper(), sender_email, *owner_params),
+            (rfq_ref_id, sender_email, *owner_params),
         )
         row = cur.fetchone()
         if row:
             return row, False
+        # Fallback: supplier replied from another email/alias explicitly referencing an existing RFQ-YYYY-NNNN
+        cur.execute(
+            f"SELECT r.* FROM rfqs r WHERE r.id = %s{owner_filter_r} LIMIT 1",
+            (rfq_ref_id, *owner_params),
+        )
+        row_any = cur.fetchone()
+        if row_any:
+            is_rfq_reply_subject = bool(
+                re.match(r"^\s*(?:re|fw|fwd)\s*:\s*RFQ\s*\[RFQ-\d{4}-[A-Z0-9]+\]", subject or "", re.IGNORECASE)
+            )
+            cur.execute(
+                "SELECT 1 FROM suppliers WHERE LOWER(email) = LOWER(%s) LIMIT 1",
+                (sender_email,),
+            )
+            sender_is_sup = bool(cur.fetchone())
+            if is_rfq_reply_subject or sender_is_sup:
+                return row_any, True
 
-    # 3. Explicit ENQ-YYYY-NNNN reference: match only an RFQ sent to this supplier
+    # 3. Explicit ENQ-YYYY-NNNN reference: match only an RFQ sent to this supplier (prefer matching port if multi-port)
     enq_match = re.search(r"(ENQ-\d{4}-[A-Z0-9]+)", full_text, re.IGNORECASE)
     if enq_match:
         enq_id = enq_match.group(1).upper()
@@ -1569,16 +1680,386 @@ def _find_rfq_for_reply(
             WHERE r.enquiry_id = %s
               AND LOWER(rs.supplier_email) = LOWER(%s){owner_filter_r}
             ORDER BY r.created_at DESC
-            LIMIT 1
+            LIMIT 10
             """,
             (enq_id, sender_email, *owner_params),
         )
-        row = cur.fetchone()
-        if row:
-            return row, False
+        rows = cur.fetchall()
+        if rows:
+            for cand in rows:
+                p_name = (cand.get("port") or "").strip()
+                if p_name and re.search(rf"\b{re.escape(p_name)}\b", full_text or "", re.IGNORECASE):
+                    return cand, False
+            return rows[0], False
 
     # Strict matching: do not auto-attach replies lacking an RFQ/ENQ Ref ID or In-Reply-To thread
     return None, False
+
+
+def _is_quantity_or_requirement_update_email(subject: str, clean_reply: str) -> bool:
+    txt = f"{subject or ''}\n{clean_reply or ''}"
+    return bool(
+        re.search(
+            r"\b(?:change|changed|update|updated|revise|revised|amend|amended|modify|modified|increase|increased|decrease|decreased|reduce|reduced|adjust|adjusted|additional|extra)\b[\s\S]{0,40}\b(?:qty|quantity|quantities|volume|stem|mt|grade|port|eta)\b"
+            r"|\b(?:qty|quantity|quantities|volume|stem)\b[\s\S]{0,30}\b(?:change|changed|update|updated|revise|revised|amend|amended|increased|decreased|instead|now)\b"
+            r"|\binstead\s+of\s+\d+(?:\.\d+)?\s*mt\b"
+            r"|\b(?:revised|updated|amended)\s+(?:bunker\s+)?(?:enquir(?:y|ies)|inquir(?:y|ies)|requirement)\b",
+            txt,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _find_existing_enquiry_for_customer_email(
+    cur,
+    sender_email: str,
+    subject: str,
+    full_text: str,
+    in_reply_to_ids: Optional[List[str]] = None,
+    owner_email: Optional[str] = None,
+    allow_cross_sender_vessel_match: bool = False,
+) -> Optional[dict]:
+    """Match a follow-up email from a customer to an active existing enquiry for review."""
+    owner_filter = " AND LOWER(COALESCE(owner_email, '')) = LOWER(%s)" if owner_email else ""
+    owner_params = (owner_email,) if owner_email else ()
+
+    # 1. Explicit ENQ-YYYY-XXXX reference in subject/body
+    enq_m = re.search(r"\b(ENQ-\d{4}-[A-Z0-9]+)\b", full_text or "", re.IGNORECASE)
+    if enq_m:
+        cur.execute(
+            f"SELECT * FROM enquiries WHERE id = %s{owner_filter} LIMIT 1",
+            (enq_m.group(1).upper(), *owner_params),
+        )
+        row = cur.fetchone()
+        if row:
+            return dict(row)
+
+    # 2. Thread reply to the original source enquiry email
+    if in_reply_to_ids:
+        cleaned_refs = [ref.strip() for ref in in_reply_to_ids if ref and ref.strip()]
+        if cleaned_refs:
+            cur.execute(
+                f"""
+                SELECT * FROM enquiries
+                WHERE COALESCE(source_email_id, '') <> ''
+                  AND source_email_id = ANY(%s){owner_filter}
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (cleaned_refs, *owner_params),
+            )
+            row = cur.fetchone()
+            if row:
+                return dict(row)
+
+    imo_m = re.search(r"\bIMO[:\s#]*(\d{7})\b", full_text or "", re.IGNORECASE)
+    if imo_m and (sender_email or allow_cross_sender_vessel_match):
+        sender_cond = "" if allow_cross_sender_vessel_match else " AND LOWER(COALESCE(contact_email, '')) = LOWER(%s)"
+        sender_args = () if allow_cross_sender_vessel_match else (sender_email,)
+        cur.execute(
+            f"""
+            SELECT * FROM enquiries
+            WHERE imo = %s{sender_cond}{owner_filter}
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (imo_m.group(1), *sender_args, *owner_params),
+        )
+        row = cur.fetchone()
+        if row:
+            return dict(row)
+
+    if sender_email:
+        cur.execute(
+            f"""
+            SELECT * FROM enquiries
+            WHERE LOWER(COALESCE(contact_email, '')) = LOWER(%s)
+              AND COALESCE(status, '') NOT IN ('Confirmed', 'Confirmed / Stem Fixed', 'Cancelled'){owner_filter}
+            ORDER BY created_at DESC
+            LIMIT 10
+            """,
+            (sender_email, *owner_params),
+        )
+        cand_rows = cur.fetchall()
+        text_lower = (full_text or "").lower()
+        for r in cand_rows:
+            vname = (r.get("vessel_name") or "").strip().lower()
+            if vname and vname != "tbn" and len(vname) >= 3 and re.search(rf"\b{re.escape(vname)}\b", text_lower):
+                return dict(r)
+        if len(cand_rows) == 1 and (
+            re.match(r"^\s*re\s*:", subject or "", re.IGNORECASE)
+            or _is_quantity_or_requirement_update_email(subject, full_text)
+        ):
+            return dict(cand_rows[0])
+
+    if allow_cross_sender_vessel_match:
+        cur.execute(
+            f"""
+            SELECT * FROM enquiries
+            WHERE COALESCE(status, '') <> 'Cancelled'{owner_filter}
+            ORDER BY created_at DESC
+            LIMIT 40
+            """,
+            (*owner_params,),
+        )
+        text_lower = (full_text or "").lower()
+        for r in cur.fetchall():
+            vname = (r.get("vessel_name") or "").strip().lower()
+            if vname and vname != "tbn" and len(vname) >= 4 and re.search(rf"\b{re.escape(vname)}\b", text_lower):
+                return dict(r)
+
+    return None
+
+
+def _parse_human_date_to_iso(raw_date: str) -> str:
+    txt = (raw_date or "").strip()
+    if not txt:
+        return ""
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", txt):
+        return txt
+    for fmt in ("%d %B %Y", "%d %b %Y", "%d-%m-%Y", "%d/%m/%Y", "%B %d, %Y", "%b %d, %Y"):
+        try:
+            return datetime.strptime(txt, fmt).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return ""
+
+
+def _classify_and_extract_bunker_email(
+    cur,
+    subject: str,
+    body: str,
+    sender_name: str,
+    sender_email: str,
+    owner_email: Optional[str] = None,
+) -> dict:
+    """Classify any incoming maritime bunker email and extract structured enquiry/order fields."""
+    subj_s = (subject or "").strip()
+    body_s = (body or "").strip()
+    full_text = f"{subj_s}\n{body_s}"
+    full_lower = full_text.lower()
+
+    # 1. Priority detection
+    priority = (
+        "Urgent"
+        if re.search(r"\b(?:urgent|urgently|asap|immediate|immediately|emergency|critical|priority|earliest)\b", full_lower)
+        else "Normal"
+    )
+
+    # 2. Category classification (ordered from most specific operational/post-offer intents to general enquiries)
+    if re.search(r"\b(?:cancel|cancellation|abort\s+stem|void\s+order)\b", full_lower):
+        cat, etype = "CANCELLATION_REQUEST", "Bunker Supply Cancellation Request"
+        action_hint = "Flag existing order for cancellation review and confirm any cancellation fees."
+    elif re.search(r"\b(?:quality\s+concern|off[\-\s]?spec|non[\-\s]?compliance|not\s+comply|certificate\s+of\s+quality|fuel\s+analysis|quality\s+dispute|sludge|water\s+content)\b", full_lower):
+        cat, etype = "QUALITY_COMPLAINT", "Bunker Quality Complaint"
+        priority = "Urgent"
+        action_hint = "Investigate off-spec complaint urgently, retrieve BDN & Certificate of Quality, and respond."
+    elif re.search(r"\b(?:invoice|final\s+invoice|bunker\s+delivery\s+note)\b", full_lower) and not re.search(r"\b(?:new\s+bunker\s+enquir|please\s+quote)\b", full_lower):
+        cat, etype = "INVOICE_BDN_ENQUIRY", "Bunker Invoice & BDN Enquiry"
+        action_hint = "Provide final bunker invoice and BDN copy for payment processing."
+    elif re.search(r"\b(?:delivery\s+schedule|barge\s+arrival\s+time|barge\s+name|delivery\s+completion\s+time|barge\s+details)\b", full_lower) and not re.search(r"\bconfirm\s+the\s+bunker\s+supply\s+order\b", full_lower):
+        cat, etype = "DELIVERY_SCHEDULE", "Bunker Delivery Schedule Enquiry"
+        action_hint = "Share barge name, ETA, supplier contact details, and delivery completion window."
+    elif re.search(r"\b(?:bunker\s+order\s+confirmation|pleased\s+to\s+confirm|confirm\s+(?:the\s+)?bunker\s+(?:supply\s+)?order|proceed\s+with\s+(?:the\s+)?arrangements)\b", full_lower):
+        cat, etype = "ORDER_CONFIRMATION", "Bunker Order Confirmation"
+        action_hint = "Convert quotation into a confirmed bunker order and arrange supplier confirmation."
+    elif re.search(r"\b(?:more\s+competitive\s+offer|review\s+(?:your\s+)?pricing|best\s+revised\s+offer|updated\s+quotation|counter[\s\-]?offer|lower\s+(?:the\s+)?price|request\s+for\s+revised\s+bunker\s+offer)\b", full_lower):
+        cat, etype = "QUOTATION_NEGOTIATION", "Bunker Quotation Negotiation"
+        action_hint = "Review target price/margin and issue a revised quotation."
+    elif re.search(r"\b(?:amendment\s+to\s+bunker\s+quantity|revised\s+requirement|original\s+requirement)\b", full_lower) or _is_quantity_or_requirement_update_email(subj_s, body_s):
+        if re.search(r"\b(?:eta|etd|schedule|laycan|arrival\s+date)\b", full_lower) and not re.search(r"\b(?:qty|quantity|mt)\b[\s\S]{0,25}\b(?:revised|amend|change|increase|reduce)\b", full_lower):
+            cat, etype = "ETA_AMENDMENT", "ETA / Delivery Schedule Change"
+            action_hint = "Review and update vessel ETA window on enquiry and inform suppliers."
+        else:
+            cat, etype = "QUANTITY_AMENDMENT", "Bunker Quantity Amendment"
+            action_hint = "Review and record revised quantities; send revised RFQs to suppliers if already dispatched."
+    elif re.search(r"\b(?:credit\s+terms|credit\s+facilities|credit\s+period|credit\s+approval|credit\s+charges)\b", full_lower):
+        cat, etype = "CREDIT_TERMS_ENQUIRY", "Bunker Credit Terms Enquiry"
+        action_hint = "Share available credit period, KYC/approval requirements, and payment currency."
+    elif re.search(r"\b(?:annual\s+bunker\s+supply\s+agreement|long[\-\s]?term\s+bunker\s+supply|12[\-\s]?month\s+supply\s+agreement|fleet\s+requirements)\b", full_lower):
+        cat, etype = "CONTRACT_ENQUIRY", "Long-Term Bunker Supply Contract Enquiry"
+        action_hint = "Prepare multi-port contract proposal with volume pricing and credit terms."
+    elif re.search(r"\b(?:lng\s+marine\s+fuel|biofuel|b24|b30|alternative\s+marine\s+fuel|sustainability\s+certification)\b", full_lower):
+        cat, etype = "ALTERNATIVE_FUEL_ENQUIRY", "Alternative Fuel Enquiry (LNG / Biofuel)"
+        action_hint = "Confirm LNG / biofuel availability, indicative pricing, specs, and certifications."
+    elif re.search(r"\b(?:availability\s+confirmation|whether\s+the\s+following\s+bunker\s+grades\s+are\s+available|confirm\s+availability)\b", full_lower):
+        cat, etype = "AVAILABILITY_ENQUIRY", "Bunker Availability Enquiry"
+        action_hint = "Check supplier availability at port and reply or convert to RFQ."
+    else:
+        cat, etype = "NEW_ENQUIRY", "New Bunker Enquiry"
+        action_hint = "Create bunker enquiry and dispatch supplier RFQs."
+
+    # 3. Extract vessels (supporting single or multiple vessels)
+    vessels_found = []
+    for vm in re.finditer(r"\bVessel(?:\s*Name)?\s*[:\-]\s*([A-Za-z0-9\s.'-]+?)(?=\s*(?:\(|\bIMO\b|\bPort\b|\bETA\b|\r?\n|$))", full_text, re.IGNORECASE):
+        v = vm.group(1).strip(" ,.-")
+        if v and v not in vessels_found:
+            vessels_found.append(v)
+    for vm in re.finditer(r"\b(?:MV|M\/V)\.?\s+([A-Za-z0-9\s.'-]+?)(?=\s*(?:\(|\bIMO\b|\bPort\b|\bETA\b|\bat\b|\bon\b|\r?\n|–|-|,|$))", full_text, re.IGNORECASE):
+        v = f"MV {vm.group(1).strip(' ,.-')}"
+        if v and not any(v.lower() == x.lower() for x in vessels_found):
+            vessels_found.append(v)
+    vessel_name = ", ".join(vessels_found[:5])
+
+    imo_m = re.search(r"\bIMO[:\s#]*(\d{7})\b", full_text, re.IGNORECASE)
+    imo_number = imo_m.group(1) if imo_m else ""
+
+    # 4. Extract ports using DB ports list
+    cur.execute("SELECT name FROM ports ORDER BY name ASC")
+    db_ports = [r["name"] for r in cur.fetchall() if r.get("name")]
+    port_hits = []
+    for p in db_ports:
+        pm = re.search(rf"\b{re.escape(p)}\b", full_text, re.IGNORECASE)
+        if pm:
+            port_hits.append((pm.start(), p))
+    port_hits.sort(key=lambda x: x[0])
+    ports_found = []
+    for _, p in port_hits:
+        if p not in ports_found:
+            ports_found.append(p)
+    port_str = ", ".join(ports_found)
+
+    # 5. Extract ETA / Delivery Date
+    eta_iso = ""
+    eta_m = re.search(
+        r"\b(?:Vessel\s*ETA|ETA|Delivery\s*Date|Supply\s*Date)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{4})\b",
+        full_text,
+        re.IGNORECASE,
+    )
+    if eta_m:
+        eta_iso = _parse_human_date_to_iso(eta_m.group(1))
+
+    # 6. Extract Delivery Type, BDN, Agreed Price, Validity, Nominated Supplier
+    delivery_type = "Barge"
+    if re.search(r"\bex[\-\s]?pipe\b", full_lower):
+        delivery_type = "Ex-Pipe"
+    elif re.search(r"\btruck\b", full_lower):
+        delivery_type = "Truck"
+
+    bdn_m = re.search(r"\b(BDN-\d{4}-[A-Z0-9]+)\b", full_text, re.IGNORECASE)
+    bdn_ref = bdn_m.group(1).upper() if bdn_m else ""
+
+    price_m = re.search(r"\b(?:USD|EUR|SGD|INR|AED)\s*(\d{2,6}(?:\.\d{1,2})?)\s*/\s*MT\b", full_text, re.IGNORECASE)
+    agreed_price = float(price_m.group(1)) if price_m else None
+
+    validity_requested = bool(re.search(r"\b(?:valid(?:ity)?|offer\s+valid|quotation\s+expiry)\b", full_lower))
+    nom_m = re.search(r"(?:nominate|nominated\s+supplier|preferred\s+supplier)\s*[:\-]?\s*([A-Za-z0-9\s.&'-]{3,60})", full_text, re.IGNORECASE)
+    nominated_supplier = nom_m.group(1).strip(" ,.\n") if nom_m else ""
+
+    # 7. Extract Fuel Grades & Quantities (for Quantity Amendment, prefer Revised requirement section)
+    qty_source_text = full_text
+    rev_sec = re.search(r"Revised\s+requirement\s*[:\-]?([\s\S]+?)(?:\bPort\b|\bETA\b|\bPlease\b|$)", full_text, re.IGNORECASE)
+    if rev_sec:
+        qty_source_text = rev_sec.group(1)
+
+    grade_pat = re.compile(r"\b(VLSFO|HSFO|LSMGO|ULSFO|MGO|LNG|B24|B30)\b", re.IGNORECASE)
+    g_tokens = list(grade_pat.finditer(qty_source_text))
+    products = []
+    seen_g = set()
+    for idx, tok in enumerate(g_tokens):
+        g_up = tok.group(1).upper()
+        if g_up in seen_g:
+            continue
+        seen_g.add(g_up)
+        end_pos = g_tokens[idx + 1].start() if idx + 1 < len(g_tokens) else len(qty_source_text)
+        nl_pos = qty_source_text.find("\n", tok.end())
+        slice_end = min(end_pos, nl_pos if nl_pos != -1 else end_pos)
+        frag_after = qty_source_text[tok.end() : slice_end]
+        nl_prev = qty_source_text.rfind("\n", 0, tok.start())
+        prev_end = g_tokens[idx - 1].end() if idx > 0 else 0
+        frag_before = qty_source_text[max(prev_end, (nl_prev + 1) if nl_prev != -1 else 0) : tok.start()]
+
+        qty_val = None
+        for frag in (frag_after, frag_before):
+            rm = re.search(r"(\d[\d,]*(?:\.\d+)?)\s*(?:-|to|–)\s*(\d[\d,]*(?:\.\d+)?)\s*MT\b", frag, re.IGNORECASE)
+            if rm:
+                qty_val = float(rm.group(2).replace(",", ""))
+                break
+            sm = re.search(r"(\d[\d,]*(?:\.\d+)?)\s*MT\b", frag, re.IGNORECASE)
+            if sm:
+                qty_val = float(sm.group(1).replace(",", ""))
+                break
+        if qty_val is None:
+            gen_m = re.search(r"(?:Quantity|Qty)\s*[:\-]\s*(\d[\d,]*(?:\.\d+)?)\s*MT\b", qty_source_text, re.IGNORECASE)
+            if gen_m and len(g_tokens) == 1:
+                qty_val = float(gen_m.group(1).replace(",", ""))
+        products.append({"grade": g_up, "quantity": qty_val, "unit": "MT"})
+
+    # 8. Customer name lookup
+    cur.execute("SELECT name, email FROM customers")
+    cust_rows = cur.fetchall()
+    customer_name = sender_name or sender_email or ""
+    for cr in cust_rows:
+        if (cr.get("email") or "").strip().lower() == (sender_email or "").strip().lower() or (
+            cr.get("name") and cr["name"].lower() in full_lower
+        ):
+            customer_name = cr["name"]
+            break
+
+    # 9. Missing fields detection
+    missing_fields = []
+    if not vessel_name:
+        missing_fields.append("Vessel")
+    if not imo_number and cat in ("NEW_ENQUIRY", "AVAILABILITY_ENQUIRY", "ALTERNATIVE_FUEL_ENQUIRY"):
+        missing_fields.append("IMO")
+    if not port_str and cat not in ("CREDIT_TERMS_ENQUIRY",):
+        missing_fields.append("Port")
+    if (not products or any(p["quantity"] is None for p in products)) and cat in ("NEW_ENQUIRY", "AVAILABILITY_ENQUIRY", "QUANTITY_AMENDMENT"):
+        missing_fields.append("Quantity")
+
+    # 10. Duplicate enquiry detection for new enquiries
+    duplicate_of_id = ""
+    if cat in ("NEW_ENQUIRY", "AVAILABILITY_ENQUIRY") and (vessel_name or imo_number):
+        owner_filter = " AND LOWER(COALESCE(owner_email, '')) = LOWER(%s)" if owner_email else ""
+        owner_params = (owner_email,) if owner_email else ()
+        cur.execute(
+            f"""
+            SELECT id, vessel_name, imo, port, fuel_grade
+            FROM enquiries
+            WHERE COALESCE(status, '') <> 'Cancelled'{owner_filter}
+            ORDER BY created_at DESC
+            LIMIT 50
+            """,
+            (*owner_params,),
+        )
+        req_grades_set = {p["grade"] for p in products}
+        req_ports_set = {p.lower() for p in ports_found}
+        for er in cur.fetchall():
+            same_imo = bool(imo_number and (er.get("imo") or "").strip() == imo_number)
+            ev_l = (er.get("vessel_name") or "").strip().lower()
+            same_vessel = bool(ev_l and vessel_name and ev_l in vessel_name.lower())
+            if not (same_imo or same_vessel):
+                continue
+            ep_set = {p.strip().lower() for p in (er.get("port") or "").split(",") if p.strip()}
+            eg_set = {g.strip().upper() for g in (er.get("fuel_grade") or "").split(",") if g.strip()}
+            port_overlap = not req_ports_set or not ep_set or bool(req_ports_set & ep_set)
+            grade_overlap = not req_grades_set or not eg_set or bool(req_grades_set & eg_set)
+            if port_overlap and grade_overlap:
+                duplicate_of_id = er["id"]
+                break
+
+    return {
+        "enquiry_type": etype,
+        "email_category": cat,
+        "priority": priority,
+        "customer": customer_name,
+        "vessel_name": vessel_name,
+        "vessels": vessels_found,
+        "imo_number": imo_number,
+        "port": port_str,
+        "ports": ports_found,
+        "eta": eta_iso,
+        "delivery_type": delivery_type,
+        "products": products,
+        "bdn_ref": bdn_ref,
+        "agreed_price": agreed_price,
+        "validity_requested": validity_requested,
+        "nominated_supplier": nominated_supplier,
+        "missing_fields": missing_fields,
+        "duplicate_of_enquiry_id": duplicate_of_id,
+        "action_hint": action_hint,
+        "status": "New Enquiry" if cat == "NEW_ENQUIRY" else etype,
+    }
 
 
 def _compute_email_content_hash(sender_email: str, subject: str, body: str) -> str:
@@ -1632,9 +2113,10 @@ def parse_and_route_incoming_email(
         has_attachments = len(att_list) > 0
         att_names_str = ", ".join(att_list)[:300]
         pdf_atts = [a for a in att_list if a.lower().endswith(".pdf")]
+        has_extracted_pdf = bool(re.search(r"\[PDF\s+[^\]]+\]", body or ""))
         att_summary = (
             f"PDF attachment requires manual review: {', '.join(pdf_atts)}"
-            if pdf_atts
+            if pdf_atts and not has_extracted_pdf
             else (f"Extracted attachments: {att_names_str}" if att_list else "")
         )
 
@@ -1737,11 +2219,25 @@ def parse_and_route_incoming_email(
                 """
                 INSERT INTO emails (
                     id, sender_name, sender_email, subject, body, received_at, status, processed,
-                    content_hash, has_attachments, attachment_names, owner_email
+                    content_hash, has_attachments, attachment_names, owner_email, linked_enquiry_id, email_kind
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s)
                 """,
-                (msg_id, sender_name, sender_email, subject, clean_reply, now_iso, email_status, content_hash, has_attachments, att_names_str, record_owner),
+                (
+                    msg_id,
+                    sender_name,
+                    sender_email,
+                    subject,
+                    clean_reply,
+                    now_iso,
+                    email_status,
+                    content_hash,
+                    has_attachments,
+                    att_names_str,
+                    record_owner,
+                    enq_id,
+                    "ENQUIRY_REVISION" if intent == "REVISION_REQUESTED" else email_status,
+                ),
             )
             log_audit(cur, record_owner, audit_act, enq_id, f"from={sender_email}; offer={offer_id or ''}")
             conn.commit()
@@ -1763,14 +2259,34 @@ def parse_and_route_incoming_email(
         )
         is_known_customer = bool(cur.fetchone())
 
-        # 1. Check if this is a Supplier Reply strictly matched by Ref ID (RFQ/ENQ) or In-Reply-To thread
-        rfq_row, is_ambiguous = (
-            (None, False)
-            if is_known_customer
-            else _find_rfq_for_reply(cur, sender_email, subject, full_text, in_reply_to_ids, scope_owner or None)
+        is_reply_subj = bool(re.match(r"^\s*re\s*:", subject or "", re.IGNORECASE))
+        is_fwd_subj = bool(re.match(r"^\s*(?:fw|fwd)\s*:", subject or "", re.IGNORECASE))
+        is_firm_offer_reply = bool(re.search(r"Firm\s+Bunker\s+Offer\s*\[ENQ-\d{4}-[A-Z0-9]+\]", subject or "", re.IGNORECASE))
+        is_explicit_rfq_reply_subj = bool(
+            re.match(r"^\s*(?:re|fw|fwd)\s*:\s*RFQ\s*\[RFQ-\d{4}-[A-Z0-9]+\]", subject or "", re.IGNORECASE)
         )
+        has_explicit_rfq_id = bool(re.search(r"RFQ-\d{4}-[A-Z0-9]+", full_text or "", re.IGNORECASE))
 
-        default_parse_grade = rfq_row["fuel_grade"] if rfq_row else "VLSFO"
+        # 1. Check if this is a Supplier Reply matched by Ref ID (RFQ/ENQ) or In-Reply-To thread.
+        # Do NOT skip matching when sender also appears in customer records if the reply targets an RFQ thread/ID.
+        rfq_row, is_ambiguous = _find_rfq_for_reply(
+            cur, sender_email, subject, full_text, in_reply_to_ids, scope_owner or None
+        )
+        if (
+            rfq_row
+            and is_known_customer
+            and not has_explicit_rfq_id
+            and not in_reply_to_ids
+            and _is_quantity_or_requirement_update_email(subject, clean_reply)
+        ):
+            rfq_row, is_ambiguous = None, False
+
+        subj_grade_m = re.search(r"\b(VLSFO|HSFO|LSMGO|ULSFO|MGO)\b", subject or "", re.IGNORECASE)
+        default_parse_grade = (
+            rfq_row["fuel_grade"]
+            if rfq_row
+            else (subj_grade_m.group(1).upper() if subj_grade_m else "VLSFO")
+        )
         parsed = parse_supplier_quote_details(clean_reply, default_parse_grade)
 
         is_known_supplier = False
@@ -1786,22 +2302,24 @@ def parse_and_route_incoming_email(
             )
             is_known_supplier = bool(cur.fetchone())
 
-        is_reply_subj = bool(re.match(r"^\s*re\s*:", subject or "", re.IGNORECASE))
-        is_fwd_subj = bool(re.match(r"^\s*(?:fw|fwd)\s*:", subject or "", re.IGNORECASE))
-        is_firm_offer_reply = bool(re.search(r"Firm\s+Bunker\s+Offer\s*\[ENQ-\d{4}-[A-Z0-9]+\]", subject or "", re.IGNORECASE))
         inquiry_text = f"{subject or ''}\n{clean_reply}"
         is_inquiry_like = bool(
-            is_fwd_subj
+            (is_fwd_subj and not is_explicit_rfq_reply_subj)
             or CUSTOMER_INQUIRY_PATTERN.search(inquiry_text)
             or (not is_reply_subj and re.search(r"\b(?:inquir(?:y|ies)|enquir(?:y|ies))\b", inquiry_text, re.IGNORECASE))
         )
         unlinked_supplier_reply = bool(
             not rfq_row
-            and not is_known_customer
             and not is_firm_offer_reply
             and not is_inquiry_like
-            and is_known_supplier
-            and (is_reply_subj or parsed["quoted_price_mt"] > 0 or bool(pdf_atts))
+            and (
+                (is_explicit_rfq_reply_subj and (is_known_supplier or parsed["quoted_price_mt"] > 0 or bool(pdf_atts)))
+                or (
+                    not is_known_customer
+                    and is_known_supplier
+                    and (is_reply_subj or parsed["quoted_price_mt"] > 0 or bool(pdf_atts))
+                )
+            )
         )
 
         if rfq_row or unlinked_supplier_reply:
@@ -1942,7 +2460,7 @@ def parse_and_route_incoming_email(
                 )
 
             if rfq_row:
-                cur.execute("UPDATE rfqs SET status = 'Reply Received' WHERE id = %s", (rfq_row["id"],))
+                _reconcile_rfq_quote_coverage(cur, rfq_row["id"])
                 if rfq_row.get("enquiry_id"):
                     cur.execute(
                         """
@@ -1968,22 +2486,126 @@ def parse_and_route_incoming_email(
             print(f"[AUTO-QUOTE] Reply from {sender_email} -> {target_rfq_id or 'NEEDS_REVIEW (no Ref ID)'} @ {parsed['currency']} {parsed['quoted_price_mt']}/MT")
             return "supplier_quote"
 
-        # 2. Otherwise check if it is a relevant Customer Bunker Enquiry using keyword filter rules
+        # 2. Classify and route all bunker enquiry / operations / post-offer customer emails
         rules = get_filter_rules(cur)
-        if is_relevant_bunker_email(sender_email, subject, clean_reply, rules, is_known_customer):
-            record_owner = scope_owner or (active_mb or GMAIL_USER).strip().lower()
+        extracted_meta = _classify_and_extract_bunker_email(
+            cur, subject, body, sender_name, sender_email, scope_owner or None
+        )
+        email_cat = extracted_meta["email_category"]
+        is_followup_cat = email_cat in (
+            "CANCELLATION_REQUEST",
+            "ORDER_CONFIRMATION",
+            "QUOTATION_NEGOTIATION",
+            "QUANTITY_AMENDMENT",
+            "ETA_AMENDMENT",
+            "DELIVERY_SCHEDULE",
+            "QUALITY_COMPLAINT",
+            "INVOICE_BDN_ENQUIRY",
+        )
+        matched_existing_enq = (
+            _find_existing_enquiry_for_customer_email(
+                cur,
+                sender_email,
+                subject,
+                full_text,
+                in_reply_to_ids,
+                scope_owner or None,
+                allow_cross_sender_vessel_match=is_followup_cat,
+            )
+            if (is_known_customer or is_followup_cat)
+            else None
+        )
+        is_followup_update = bool(
+            matched_existing_enq
+            and (
+                is_followup_cat
+                or is_reply_subj
+                or bool(re.search(r"\bENQ-\d{4}-[A-Z0-9]+\b", full_text, re.IGNORECASE))
+            )
+        )
+        # Keep PDF messages available for manual review even when the file is scanned or its text has no known keywords.
+        if is_relevant_bunker_email(sender_email, subject, clean_reply, rules, is_known_customer) or is_followup_update or bool(pdf_atts):
+            record_owner = scope_owner or (
+                (matched_existing_enq.get("owner_email") if matched_existing_enq else "") or active_mb or GMAIL_USER
+            ).strip().lower()
+            linked_enq_id = matched_existing_enq["id"] if is_followup_update and matched_existing_enq else ""
+            email_kind = (
+                "ENQUIRY_REVISION"
+                if linked_enq_id and email_cat in ("QUANTITY_AMENDMENT", "ETA_AMENDMENT")
+                else email_cat
+            )
+            dup_of_id = "" if linked_enq_id else (extracted_meta.get("duplicate_of_enquiry_id") or "")
+
+            # Apply automatic enquiry state transitions for matched follow-up emails
+            if linked_enq_id and matched_existing_enq:
+                if email_cat == "CANCELLATION_REQUEST":
+                    cur.execute(
+                        """
+                        UPDATE enquiries
+                        SET cancellation_requested = TRUE,
+                            cancellation_note = %s,
+                            status = CASE WHEN status <> 'Cancelled' THEN 'Cancellation Review' ELSE status END
+                        WHERE id = %s
+                        """,
+                        (clean_reply[:1200], linked_enq_id),
+                    )
+                    log_audit(cur, record_owner, "CANCELLATION_REQUESTED", linked_enq_id, f"from={sender_email}")
+                elif email_cat == "ORDER_CONFIRMATION" and not matched_existing_enq.get("confirmed_at"):
+                    cur.execute(
+                        """
+                        UPDATE enquiries
+                        SET status = 'Confirmed',
+                            confirmed_at = %s,
+                            confirmation_note = %s
+                        WHERE id = %s
+                        """,
+                        (now_iso, clean_reply[:1500], linked_enq_id),
+                    )
+                    log_audit(cur, record_owner, "CUSTOMER_CONFIRMED", linked_enq_id, f"from={sender_email}")
+                elif email_cat == "QUOTATION_NEGOTIATION" and not matched_existing_enq.get("confirmed_at"):
+                    cur.execute(
+                        """
+                        UPDATE enquiries
+                        SET status = 'Revision Requested',
+                            confirmation_note = %s
+                        WHERE id = %s
+                        """,
+                        (clean_reply[:1500], linked_enq_id),
+                    )
+                    log_audit(cur, record_owner, "CUSTOMER_REVISION_REQUESTED", linked_enq_id, f"from={sender_email}")
+                else:
+                    log_audit(cur, record_owner, "CUSTOMER_UPDATE_EMAIL_RECEIVED", linked_enq_id, f"cat={email_cat}; from={sender_email}")
+
             cur.execute(
                 """
                 INSERT INTO emails (
                     id, sender_name, sender_email, subject, body, received_at, status, processed,
-                    content_hash, has_attachments, attachment_names, owner_email
+                    content_hash, has_attachments, attachment_names, owner_email, linked_enquiry_id,
+                    email_kind, email_category, priority, extracted_json, duplicate_of_id
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, 'MATCHED', 0, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, 'MATCHED', 0, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
-                (msg_id, sender_name, sender_email, subject, body, now_iso, content_hash, has_attachments, att_names_str, record_owner),
+                (
+                    msg_id,
+                    sender_name,
+                    sender_email,
+                    subject,
+                    body,
+                    now_iso,
+                    content_hash,
+                    has_attachments,
+                    att_names_str,
+                    record_owner,
+                    linked_enq_id,
+                    email_kind,
+                    email_cat,
+                    extracted_meta.get("priority") or "Normal",
+                    json.dumps(extracted_meta),
+                    dup_of_id,
+                ),
             )
             conn.commit()
-            print(f"[NEW ENQUIRY EMAIL] Captured from {sender_email}: {subject}")
+            print(f"[NEW ENQUIRY EMAIL] Captured ({email_cat}/{extracted_meta.get('priority')}) from {sender_email}: {subject}" + (f" (linked -> {linked_enq_id})" if linked_enq_id else ""))
             return "matched_enquiry"
         else:
             print(f"[IGNORED UNRELATED EMAIL] {sender_email}: {subject}")
@@ -2144,6 +2766,104 @@ def poll_gmail_once(target_account_email: Optional[str] = None):
                 pass
 
 
+def _fetch_live_shipandbunker_prices(timeout_sec: int = 12) -> tuple[list[dict], str]:
+    """Fetch latest daily VLSFO, HSFO, and MGO bunker prices (USD/MT) from Ship & Bunker public prices table."""
+    url = "https://shipandbunker.com/prices"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        raw_html = resp.read().decode("utf-8", errors="ignore")
+
+    clean_cell = lambda s: re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", " ", s))).strip()
+    row_pat = re.compile(
+        r"^([A-Za-z][A-Za-z0-9\s/.\-]{1,40}?)\s+"
+        r"\$([0-9,]+(?:\.\d+)?)\s+[+-]?[0-9,.]+\s+"
+        r"\$([0-9,]+(?:\.\d+)?)\s+[+-]?[0-9,.]+\s+"
+        r"\$([0-9,]+(?:\.\d+)?)\s+[+-]?[0-9,.]+"
+        r"(?:\s+([A-Z][a-z]{2}\s+\d{1,2}))?$"
+    )
+    records = []
+    seen_ports = set()
+    latest_date = ""
+    for tr_html in re.findall(r"<tr[^>]*>([\s\S]*?)</tr>", raw_html, re.IGNORECASE):
+        text_row = clean_cell(tr_html)
+        if "$" not in text_row:
+            continue
+        m = row_pat.match(text_row)
+        if not m:
+            continue
+        port_name = m.group(1).strip()
+        if port_name.lower().endswith("average") or port_name in seen_ports:
+            continue
+        seen_ports.add(port_name)
+        date_str = (m.group(5) or "").strip()
+        if date_str and not latest_date:
+            latest_date = date_str
+        src_label = f"Ship & Bunker Live ({date_str})" if date_str else "Ship & Bunker Live"
+        vlsfo_p = float(m.group(2).replace(",", ""))
+        hsfo_p = float(m.group(3).replace(",", ""))
+        mgo_p = float(m.group(4).replace(",", ""))
+        for grade, price in (("VLSFO", vlsfo_p), ("HSFO", hsfo_p), ("MGO", mgo_p)):
+            if price > 0:
+                records.append({
+                    "port": port_name,
+                    "fuel_grade": grade,
+                    "market_price_mt": price,
+                    "currency": "USD",
+                    "source": src_label,
+                })
+    summary_source = f"Ship & Bunker Live ({latest_date})" if latest_date else "Ship & Bunker Live"
+    return records, summary_source
+
+
+def _sync_live_market_prices_db(conn) -> tuple[list[dict], str]:
+    records, summary_source = _fetch_live_shipandbunker_prices()
+    if not records:
+        return [], summary_source
+    cur = conn.cursor()
+    now_iso = now_local_iso()
+    for rec in records:
+        port_s = rec["port"]
+        grade_s = rec["fuel_grade"]
+        port_slug = re.sub(r"[^A-Z0-9]", "", port_s.upper())[:6] or "PORT"
+        mid = f"MKT-{port_slug}-{grade_s}"
+        cur.execute(
+            """
+            INSERT INTO market_prices (id, port, fuel_grade, market_price_mt, currency, source, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (port, fuel_grade) DO UPDATE SET
+                market_price_mt = EXCLUDED.market_price_mt,
+                currency = EXCLUDED.currency,
+                source = EXCLUDED.source,
+                updated_at = EXCLUDED.updated_at
+            """,
+            (mid, port_s, grade_s, rec["market_price_mt"], rec["currency"], rec["source"], now_iso),
+        )
+    conn.commit()
+    return records, summary_source
+
+
+def market_price_sync_worker():
+    time.sleep(2)
+    while True:
+        try:
+            conn = get_db()
+            try:
+                recs, src = _sync_live_market_prices_db(conn)
+                if recs:
+                    print(f"[MARKET SYNC] Updated {len(recs)} live market benchmark entries ({src})")
+            finally:
+                conn.close()
+        except Exception as e:
+            print(f"[MARKET SYNC INFO] Live market refresh skipped: {e}")
+        time.sleep(3600)
+
+
 def poll_gmail_worker():
     while True:
         try:
@@ -2157,6 +2877,8 @@ def poll_gmail_worker():
 def start_background_listener():
     thread = threading.Thread(target=poll_gmail_worker, daemon=True)
     thread.start()
+    mkt_thread = threading.Thread(target=market_price_sync_worker, daemon=True)
+    mkt_thread.start()
 
 
 class LoginRequest(BaseModel):
@@ -2186,6 +2908,9 @@ class EnquiryCreate(BaseModel):
     remarks: Optional[str] = ""
     source_email_id: Optional[str] = None
     product_lines: Optional[List[dict]] = None
+    revision_note: Optional[str] = ""
+    priority: Optional[str] = "Normal"
+    enquiry_type: Optional[str] = "New Bunker Enquiry"
 
 
 class DraftCreate(BaseModel):
@@ -2295,6 +3020,8 @@ class ManualEmailIntake(BaseModel):
     sender_email: str
     subject: str
     body: str
+    attachment_pdf_base64: Optional[str] = None
+    attachment_pdf_name: Optional[str] = None
 
 
 class FilterRulesUpdate(BaseModel):
@@ -2704,10 +3431,16 @@ def analyze_forwarded_email(em: dict, desk_map: dict) -> dict:
     sender_email = (em.get("sender_email") or "").strip()
     sender_name = (em.get("sender_name") or "").strip()
 
+    has_re_subject = bool(re.match(r"^\s*re\s*:", subj, re.IGNORECASE))
     has_fw_subject = bool(re.match(r"^(?:fw|fwd)\s*:", subj, re.IGNORECASE))
+    fw_body_pattern = (
+        r"(?:----------\s*Forwarded message\s*---------|Begin forwarded message:)"
+        if has_re_subject and not has_fw_subject
+        else r"(?:----------\s*Forwarded message\s*---------|Begin forwarded message:|-----Original Message-----|^\s*From:\s*.+@.+)"
+    )
     has_fw_body = bool(
         re.search(
-            r"(?:----------\s*Forwarded message\s*---------|Begin forwarded message:|-----Original Message-----|^\s*From:\s*.+@.+)",
+            fw_body_pattern,
             body,
             re.IGNORECASE | re.MULTILINE,
         )
@@ -2799,7 +3532,14 @@ def get_platform_state(user: dict = Depends(require_auth)):
             "SELECT * FROM emails WHERE status = 'MATCHED' AND LOWER(COALESCE(owner_email, '')) = LOWER(%s) ORDER BY received_at DESC",
             (user["email"],),
         )
-        emails = [analyze_forwarded_email(dict(r), desk_map) for r in cur.fetchall()]
+        emails = []
+        for r in cur.fetchall():
+            em_d = analyze_forwarded_email(dict(r), desk_map)
+            try:
+                em_d["extracted"] = json.loads(em_d.get("extracted_json") or "{}") if em_d.get("extracted_json") else None
+            except Exception:
+                em_d["extracted"] = None
+            emails.append(em_d)
 
         cur.execute(
             "SELECT * FROM enquiries WHERE LOWER(COALESCE(owner_email, '')) = LOWER(%s) ORDER BY created_at DESC",
@@ -2909,6 +3649,50 @@ def get_platform_state(user: dict = Depends(require_auth)):
             qd["forwarded_by"] = fw_info["forwarded_by"]
             quotes.append(qd)
 
+        # Enrich each RFQ and its suppliers with grade-wise quoted vs. pending breakdown
+        quotes_by_rfq = {}
+        for qd in quotes:
+            rid = qd.get("rfq_id")
+            if rid:
+                quotes_by_rfq.setdefault(rid, []).append(qd)
+        for r in rfqs:
+            req_grades = []
+            seen_g = set()
+            for ln in r.get("lines") or []:
+                g = (ln.get("fuel_grade") or "").strip().upper()
+                if g and g not in seen_g:
+                    seen_g.add(g)
+                    req_grades.append(g)
+            if not req_grades:
+                for tok in _split_csv_tokens(r.get("fuel_grade")):
+                    g = tok.strip().upper()
+                    if g and g not in seen_g:
+                        seen_g.add(g)
+                        req_grades.append(g)
+            r_quotes = [
+                qd for qd in quotes_by_rfq.get(r["id"], [])
+                if qd.get("is_latest") is not False and (qd.get("status") or "") != "Withdrawn" and float(qd.get("quoted_price_mt") or 0) > 0
+            ]
+            quoted_set = set()
+            sup_quoted_map = {}
+            for qd in r_quotes:
+                qg = (qd.get("fuel_grade") or "").split(",")[0].strip().upper()
+                if not qg:
+                    continue
+                if not req_grades or qg in seen_g:
+                    quoted_set.add(qg)
+                sup_em = (qd.get("supplier_email") or "").strip().lower()
+                if sup_em:
+                    sup_quoted_map.setdefault(sup_em, set()).add(qg)
+            r["requested_grades"] = req_grades
+            r["quoted_grades"] = [g for g in req_grades if g in quoted_set]
+            r["pending_grades"] = [g for g in req_grades if g not in quoted_set]
+            for sup in r.get("suppliers") or []:
+                sup_em = (sup.get("supplier_email") or "").strip().lower()
+                sq_set = sup_quoted_map.get(sup_em, set())
+                sup["quoted_grades"] = [g for g in req_grades if g in sq_set] if req_grades else sorted(sq_set)
+                sup["pending_grades"] = [g for g in req_grades if g not in sq_set]
+
         cur.execute(
             "SELECT imo, name, call_sign AS \"callSign\", grt, flag, vessel_type AS type, owner, manager FROM vessels ORDER BY name ASC"
         )
@@ -2947,9 +3731,9 @@ def get_platform_state(user: dict = Depends(require_auth)):
 
         cur.execute(
             """
-            SELECT id, sender_name, sender_email, subject, body, received_at, status, attachment_names
+            SELECT id, sender_name, sender_email, subject, body, received_at, status, attachment_names, linked_enquiry_id, email_kind
             FROM emails
-            WHERE status IN ('MATCHED', 'CONVERTED', 'SUPPLIER_QUOTE', 'CUSTOMER_CONFIRMATION')
+            WHERE status IN ('MATCHED', 'CONVERTED', 'SUPPLIER_QUOTE', 'CUSTOMER_CONFIRMATION', 'CUSTOMER_REVISION_REQUEST')
               AND LOWER(COALESCE(owner_email, '')) = LOWER(%s)
             ORDER BY received_at DESC
             LIMIT 250
@@ -3047,12 +3831,136 @@ def export_backup_snapshot(user: dict = Depends(require_auth)):
 
 @app.post("/api/emails/intake")
 def intake_email(req: ManualEmailIntake, user: dict = Depends(require_auth)):
+    body = req.body.strip()
+    attachment_names = []
+    if req.attachment_pdf_base64:
+        filename = os.path.basename((req.attachment_pdf_name or "attachment.pdf").strip())
+        if not filename.lower().endswith(".pdf"):
+            raise HTTPException(status_code=400, detail="Only PDF attachments are supported.")
+        if len(req.attachment_pdf_base64) > 21_000_000:
+            raise HTTPException(status_code=413, detail="PDF attachment must be 15 MB or smaller.")
+        try:
+            pdf_bytes = base64.b64decode(req.attachment_pdf_base64, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(status_code=400, detail="The uploaded PDF could not be read.")
+        if len(pdf_bytes) > 15 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="PDF attachment must be 15 MB or smaller.")
+        if b"%PDF-" not in pdf_bytes[:1024]:
+            raise HTTPException(status_code=400, detail="The selected file is not a valid PDF.")
+        pdf_text = _extract_pdf_text(pdf_bytes)
+        pdf_content = pdf_text or "Text extraction unavailable; manual review required."
+        body = f"{body}\n\n[PDF {filename}]\n{pdf_content}".strip()
+        attachment_names.append(filename)
+    if not body:
+        raise HTTPException(status_code=422, detail="Enter an email body or attach a text-based PDF.")
+
     msg_id = f"manual-{int(time.time() * 1000)}"
     route = parse_and_route_incoming_email(
-        msg_id, req.sender_name, req.sender_email, req.subject, req.body,
+        msg_id, req.sender_name, req.sender_email, req.subject, body,
+        attachment_names=attachment_names,
         owner_email=user["email"].strip().lower(),
     )
     return {"status": "processed", "id": msg_id, "route": route}
+
+
+class EmailReplyRequest(BaseModel):
+    to_email: str
+    subject: str
+    body: str
+    mark_processed: bool = True
+
+
+class ResolveCancellationRequest(BaseModel):
+    action: str  # "approve_cancel" or "reject_cancel"
+    note: Optional[str] = ""
+
+
+@app.post("/api/emails/{email_id}/reply")
+def reply_to_inbox_email(email_id: str, req: EmailReplyRequest, user: dict = Depends(require_auth)):
+    to_addr = (req.to_email or "").strip()
+    if not _is_valid_email(to_addr):
+        raise HTTPException(status_code=400, detail="Enter a valid recipient email address.")
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        em = _assert_record_owner(cur, "emails", email_id, user["email"], "Email")
+        mailbox_cfg = get_mailbox_config(cur, user["email"])
+        smtp_sent = False
+        smtp_error = ""
+        if mailbox_cfg.get("configured"):
+            try:
+                sender_addr = mailbox_cfg["mailbox_email"]
+                smtp_host = mailbox_cfg.get("smtp_host") or "smtp.gmail.com"
+                smtp_port = int(mailbox_cfg.get("smtp_port") or 465)
+                msg = MIMEMultipart()
+                msg["From"] = sender_addr
+                msg["To"] = to_addr
+                msg["Subject"] = req.subject
+                if "@" in str(email_id):
+                    raw_mid = str(email_id).strip()
+                    mid_hdr = raw_mid if raw_mid.startswith("<") else f"<{raw_mid}>"
+                    msg["In-Reply-To"] = mid_hdr
+                    msg["References"] = mid_hdr
+                msg.attach(MIMEText(req.body, "plain"))
+                server_cm = smtplib.SMTP_SSL(smtp_host, 465, timeout=15) if smtp_port == 465 else smtplib.SMTP(smtp_host, smtp_port, timeout=15)
+                with server_cm as server:
+                    if smtp_port != 465:
+                        server.starttls()
+                    server.login(sender_addr, mailbox_cfg["mailbox_password"])
+                    server.sendmail(sender_addr, [to_addr], msg.as_string())
+                smtp_sent = True
+            except Exception as exc:
+                smtp_error = str(exc)
+
+        if req.mark_processed:
+            cur.execute("UPDATE emails SET status = 'CONVERTED', processed = 1 WHERE id = %s", (email_id,))
+        log_audit(cur, user["email"], "EMAIL_REPLY_SENT", email_id, f"cat={em.get('email_category') or ''}; to={to_addr}; smtp={smtp_sent}")
+        conn.commit()
+        return {"status": "replied", "smtp_sent": smtp_sent, "smtp_error": smtp_error, "to_email": to_addr}
+    finally:
+        conn.close()
+
+
+@app.post("/api/enquiries/{enquiry_id}/resolve-cancellation")
+def resolve_enquiry_cancellation(enquiry_id: str, req: ResolveCancellationRequest, user: dict = Depends(require_auth)):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        enq = _assert_record_owner(cur, "enquiries", enquiry_id, user["email"], "Enquiry")
+        if req.action == "approve_cancel":
+            cur.execute(
+                """
+                UPDATE enquiries
+                SET status = 'Cancelled',
+                    cancellation_requested = FALSE,
+                    cancellation_note = CASE WHEN %s <> '' THEN %s ELSE COALESCE(cancellation_note, '') END
+                WHERE id = %s
+                """,
+                ((req.note or "").strip(), (req.note or "").strip(), enquiry_id),
+            )
+            log_audit(cur, user["email"], "ORDER_CANCELLED", enquiry_id, req.note or "Approved cancellation request")
+            conn.commit()
+            return {"status": "cancelled", "id": enquiry_id}
+        else:
+            cur.execute(
+                """
+                UPDATE enquiries
+                SET cancellation_requested = FALSE,
+                    status = CASE
+                        WHEN confirmed_at IS NOT NULL AND confirmed_at <> '' THEN 'Confirmed'
+                        WHEN offer_sent_at IS NOT NULL THEN 'Offer Sent to Customer'
+                        WHEN cost_price_mt IS NOT NULL THEN 'Cost & Offer Ready'
+                        ELSE 'Enquiry'
+                    END
+                WHERE id = %s
+                """,
+                (enquiry_id,),
+            )
+            log_audit(cur, user["email"], "CANCELLATION_REJECTED", enquiry_id, req.note or "Kept active")
+            conn.commit()
+            return {"status": "retained", "id": enquiry_id}
+    finally:
+        conn.close()
 
 
 @app.delete("/api/emails/{email_id}")
@@ -3069,6 +3977,70 @@ def dismiss_email(email_id: str, user: dict = Depends(require_auth)):
         conn.close()
 
 
+def _summarize_enquiry_requirement_changes(
+    existing_enq: dict,
+    old_lines: List[dict],
+    req: EnquiryCreate,
+    new_lines: List[dict],
+) -> tuple[bool, str]:
+    """Compare existing enquiry requirements with incoming update; return (changed, summary)."""
+    diffs: List[str] = []
+
+    def _norm_lines(rows: List[dict], fallback_grade: str, fallback_min: float, fallback_max: float, fallback_uom: str) -> dict:
+        out = {}
+        src = rows or [{"fuel_grade": fallback_grade, "min_qty": fallback_min, "max_qty": fallback_max, "uom": fallback_uom}]
+        for r in src:
+            g = (r.get("product") or r.get("fuel_grade") or fallback_grade or "").strip().upper()
+            if not g:
+                continue
+            out[g] = (
+                float(r.get("min_qty") if r.get("min_qty") is not None else (fallback_min or 0)),
+                float(r.get("max_qty") if r.get("max_qty") is not None else (fallback_max or 0)),
+                (r.get("uom") or fallback_uom or "MT").strip().upper(),
+            )
+        return out
+
+    old_map = _norm_lines(
+        old_lines,
+        existing_enq.get("fuel_grade") or "",
+        float(existing_enq.get("min_qty") or 0),
+        float(existing_enq.get("max_qty") or 0),
+        existing_enq.get("uom") or "MT",
+    )
+    new_map = _norm_lines(
+        new_lines,
+        req.fuel_grade,
+        float(req.min_qty or 0),
+        float(req.max_qty or 0),
+        req.uom or "MT",
+    )
+
+    def _fmt_q(q_tuple):
+        mn, mx, u = q_tuple
+        mn_s = f"{mn:g}"
+        mx_s = f"{mx:g}"
+        return f"{mn_s} {u}" if mn_s == mx_s else f"{mn_s}-{mx_s} {u}"
+
+    for grade in sorted(set(old_map.keys()) | set(new_map.keys())):
+        if grade not in old_map:
+            diffs.append(f"Added {grade}: {_fmt_q(new_map[grade])}")
+        elif grade not in new_map:
+            diffs.append(f"Removed {grade} ({_fmt_q(old_map[grade])})")
+        elif old_map[grade] != new_map[grade]:
+            diffs.append(f"{grade}: {_fmt_q(old_map[grade])} → {_fmt_q(new_map[grade])}")
+
+    old_ports = [p.lower() for p in _split_csv_tokens(existing_enq.get("port"))]
+    new_ports = [p.lower() for p in _split_csv_tokens(req.port)]
+    if old_ports != new_ports:
+        diffs.append(f"Port: {existing_enq.get('port') or '—'} → {', '.join(_split_csv_tokens(req.port)) or req.port}")
+    if (existing_enq.get("vessel_name") or "").strip().lower() != (req.vessel_name or "").strip().lower():
+        diffs.append(f"Vessel: {existing_enq.get('vessel_name') or '—'} → {req.vessel_name or '—'}")
+    if (existing_enq.get("eta_from") or "") != (req.eta_from or "") or (existing_enq.get("eta_to") or "") != (req.eta_to or ""):
+        diffs.append("ETA window updated")
+
+    return bool(diffs), "; ".join(diffs)
+
+
 @app.post("/api/enquiries")
 def create_enquiry(req: EnquiryCreate, user: dict = Depends(require_auth)):
     curr_u = (req.currency or "USD").strip().upper()
@@ -3083,7 +4055,7 @@ def create_enquiry(req: EnquiryCreate, user: dict = Depends(require_auth)):
     try:
         cur = conn.cursor()
         owner_l = user["email"].strip().lower()
-        cur.execute("SELECT owner_email FROM enquiries WHERE id = %s", (req.id,))
+        cur.execute("SELECT * FROM enquiries WHERE id = %s", (req.id,))
         existing_enq = cur.fetchone()
         if existing_enq and (existing_enq.get("owner_email") or "").strip().lower() != owner_l:
             raise HTTPException(status_code=403, detail="Access denied: you do not own this Enquiry.")
@@ -3093,14 +4065,54 @@ def create_enquiry(req: EnquiryCreate, user: dict = Depends(require_auth)):
             if src_email and (src_email.get("owner_email") or "").strip().lower() != owner_l:
                 raise HTTPException(status_code=403, detail="Access denied: you do not own the source email.")
 
+        normalized_port = ", ".join(_split_csv_tokens(req.port)) or (req.port or "").strip()
+        lines_to_save = req.product_lines if req.product_lines else [
+            {"product": req.fuel_grade, "min_qty": req.min_qty, "max_qty": req.max_qty, "uom": req.uom}
+        ]
         now_iso = now_local_iso()
+
+        existing_rfqs_count = 0
+        req_changed = False
+        diff_summary = ""
+        flag_revised_rfq = False
+        next_revision_note = (req.revision_note or "").strip()
+        next_revised_at = ""
+        next_status_on_update = existing_enq.get("status") if existing_enq else "Enquiry"
+
+        if existing_enq:
+            cur.execute("SELECT fuel_grade, min_qty, max_qty, uom FROM enquiry_lines WHERE enquiry_id = %s ORDER BY id ASC", (req.id,))
+            old_lines = [dict(r) for r in cur.fetchall()]
+            if not old_lines and existing_enq.get("product_lines_json"):
+                try:
+                    old_lines = json.loads(existing_enq["product_lines_json"]) or []
+                except Exception:
+                    old_lines = []
+            req_changed, diff_summary = _summarize_enquiry_requirement_changes(dict(existing_enq), old_lines, req, lines_to_save)
+            cur.execute(
+                "SELECT COUNT(*) AS cnt FROM rfqs WHERE enquiry_id = %s AND COALESCE(dispatch_status, 'SENT') <> 'FAILED'",
+                (req.id,),
+            )
+            existing_rfqs_count = int((cur.fetchone() or {}).get("cnt") or 0)
+            if not next_revision_note:
+                next_revision_note = diff_summary
+            if req_changed:
+                next_revised_at = now_iso
+            if req_changed and existing_rfqs_count > 0:
+                flag_revised_rfq = True
+                if (existing_enq.get("status") or "") not in ("Confirmed", "Confirmed / Stem Fixed"):
+                    next_status_on_update = "Revised — Review RFQs"
+            else:
+                flag_revised_rfq = bool(existing_enq.get("revised_rfq_required"))
+
         cur.execute(
             """
             INSERT INTO enquiries (
                 id, customer_name, contact_name, contact_email, vessel_name, imo, port,
                 delivery_location, delivery_type, eta_from, eta_to, etd, fuel_grade,
-                min_qty, max_qty, uom, currency, payment_term, remarks, status, source_email_id, product_lines_json, revision, owner_email, created_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'Enquiry', %s, %s, 1, %s, %s)
+                min_qty, max_qty, uom, currency, payment_term, remarks, status, source_email_id,
+                product_lines_json, revision, revision_note, revised_at, revised_rfq_required,
+                priority, enquiry_type, owner_email, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'Enquiry', %s, %s, 1, '', '', FALSE, %s, %s, %s, %s)
             ON CONFLICT (id) DO UPDATE SET
                 customer_name = EXCLUDED.customer_name,
                 contact_name = EXCLUDED.contact_name,
@@ -3120,8 +4132,16 @@ def create_enquiry(req: EnquiryCreate, user: dict = Depends(require_auth)):
                 currency = EXCLUDED.currency,
                 payment_term = EXCLUDED.payment_term,
                 remarks = EXCLUDED.remarks,
+                status = %s,
+                source_email_id = COALESCE(NULLIF(enquiries.source_email_id, ''), EXCLUDED.source_email_id),
                 product_lines_json = EXCLUDED.product_lines_json,
-                revision = COALESCE(enquiries.revision, 1) + 1
+                revision = COALESCE(enquiries.revision, 1) + 1,
+                revision_note = CASE WHEN %s <> '' THEN %s ELSE COALESCE(enquiries.revision_note, '') END,
+                revised_at = CASE WHEN %s <> '' THEN %s ELSE COALESCE(enquiries.revised_at, '') END,
+                revised_rfq_required = %s,
+                priority = EXCLUDED.priority,
+                enquiry_type = EXCLUDED.enquiry_type,
+                offer_sent_at = CASE WHEN %s <> '' AND COALESCE(enquiries.status, '') NOT IN ('Confirmed', 'Confirmed / Stem Fixed') THEN NULL ELSE enquiries.offer_sent_at END
             RETURNING revision
             """,
             (
@@ -3131,7 +4151,7 @@ def create_enquiry(req: EnquiryCreate, user: dict = Depends(require_auth)):
                 req.contact_email,
                 req.vessel_name,
                 req.imo,
-                req.port,
+                normalized_port,
                 req.delivery_location,
                 req.delivery_type,
                 req.eta_from,
@@ -3146,8 +4166,17 @@ def create_enquiry(req: EnquiryCreate, user: dict = Depends(require_auth)):
                 req.remarks,
                 req.source_email_id,
                 json.dumps(req.product_lines or []),
+                (req.priority or "Normal").strip() or "Normal",
+                (req.enquiry_type or "New Bunker Enquiry").strip() or "New Bunker Enquiry",
                 owner_l,
                 now_iso,
+                next_status_on_update or "Enquiry",
+                next_revision_note,
+                next_revision_note,
+                next_revised_at,
+                next_revised_at,
+                flag_revised_rfq,
+                next_revised_at,
             ),
         )
         rev_row = cur.fetchone()
@@ -3155,13 +4184,14 @@ def create_enquiry(req: EnquiryCreate, user: dict = Depends(require_auth)):
 
         # Sync normalized enquiry_lines
         cur.execute("DELETE FROM enquiry_lines WHERE enquiry_id = %s", (req.id,))
-        lines_to_save = req.product_lines if req.product_lines else [
-            {"product": req.fuel_grade, "min_qty": req.min_qty, "max_qty": req.max_qty, "uom": req.uom}
-        ]
+        grade_min_map = {}
         for idx, pl in enumerate(lines_to_save):
             grade_val = (pl.get("product") or pl.get("fuel_grade") or req.fuel_grade or "VLSFO").strip()
             if not grade_val:
                 continue
+            min_v = float(pl.get("min_qty") or req.min_qty or 0)
+            max_v = float(pl.get("max_qty") or pl.get("min_qty") or req.max_qty or 0)
+            grade_min_map[grade_val.upper()] = min_v
             cur.execute(
                 """
                 INSERT INTO enquiry_lines (enquiry_id, line_no, fuel_grade, spec, min_qty, max_qty, uom, remarks)
@@ -3172,12 +4202,32 @@ def create_enquiry(req: EnquiryCreate, user: dict = Depends(require_auth)):
                     idx + 1,
                     grade_val,
                     pl.get("spec") or "",
-                    float(pl.get("min_qty") or req.min_qty or 0),
-                    float(pl.get("max_qty") or pl.get("min_qty") or req.max_qty or 0),
+                    min_v,
+                    max_v,
                     pl.get("uom") or req.uom or "MT",
                     pl.get("remarks") or "",
                 ),
             )
+
+        # Re-evaluate qty_shortfall on existing supplier quotes against the updated enquiry quantities
+        if existing_enq and req_changed:
+            cur.execute(
+                """
+                SELECT sq.id, sq.fuel_grade, sq.offered_qty_mt
+                FROM supplier_quotes sq
+                JOIN rfqs r ON r.id = sq.rfq_id
+                WHERE r.enquiry_id = %s AND sq.offered_qty_mt IS NOT NULL
+                """,
+                (req.id,),
+            )
+            for sq_row in cur.fetchall():
+                sq_grade = (sq_row.get("fuel_grade") or "").split(",")[0].strip().upper()
+                req_min_q = grade_min_map.get(sq_grade, float(req.min_qty or 0))
+                new_shortfall = bool(req_min_q > 0 and float(sq_row["offered_qty_mt"]) < req_min_q)
+                cur.execute(
+                    "UPDATE supplier_quotes SET qty_shortfall = %s WHERE id = %s",
+                    (new_shortfall, sq_row["id"]),
+                )
 
         # Dynamically persist new customer, port, or vessel into reference tables
         if req.customer_name and req.customer_name.strip():
@@ -3195,10 +4245,10 @@ def create_enquiry(req: EnquiryCreate, user: dict = Depends(require_auth)):
                     req.payment_term or "30 Days",
                 ),
             )
-        if req.port and req.port.strip():
+        for port_tok in _split_csv_tokens(normalized_port):
             cur.execute(
                 "INSERT INTO ports (name) VALUES (%s) ON CONFLICT (name) DO NOTHING",
-                (req.port.strip(),),
+                (port_tok,),
             )
         if req.imo and req.imo.strip() and req.vessel_name and req.vessel_name.strip():
             cur.execute(
@@ -3212,12 +4262,58 @@ def create_enquiry(req: EnquiryCreate, user: dict = Depends(require_auth)):
 
         if req.source_email_id:
             cur.execute(
-                "UPDATE emails SET status = 'CONVERTED', processed = 1 WHERE id = %s",
-                (req.source_email_id,),
+                "UPDATE emails SET status = 'CONVERTED', processed = 1, linked_enquiry_id = %s WHERE id = %s",
+                (req.id, req.source_email_id),
             )
-        log_audit(cur, user["email"], "ENQUIRY_SAVED", req.id, f"rev={enq_rev}; {req.vessel_name} / {req.port} / {req.fuel_grade}")
+        audit_act = "ENQUIRY_REVISED" if existing_enq else "ENQUIRY_SAVED"
+        audit_details = (
+            f"rev={enq_rev}; rfqs_sent={existing_rfqs_count}; revised_rfq_required={flag_revised_rfq}; {next_revision_note or (req.vessel_name + ' / ' + req.port)}"
+            if existing_enq
+            else f"rev={enq_rev}; {req.vessel_name} / {req.port} / {req.fuel_grade}"
+        )
+        log_audit(cur, user["email"], audit_act, req.id, audit_details)
         conn.commit()
-        return {"status": "created", "id": req.id, "revision": enq_rev}
+        return {
+            "status": "updated" if existing_enq else "created",
+            "id": req.id,
+            "revision": enq_rev,
+            "changes_detected": req_changed,
+            "revision_note": next_revision_note,
+            "existing_rfqs_count": existing_rfqs_count,
+            "revised_rfq_required": flag_revised_rfq,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/enquiries/{enquiry_id}/clear-revised-rfq")
+def clear_revised_rfq_flag(enquiry_id: str, user: dict = Depends(require_auth)):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        enq = _assert_record_owner(cur, "enquiries", enquiry_id, user["email"], "Enquiry")
+        cur.execute(
+            """
+            UPDATE enquiries
+            SET revised_rfq_required = FALSE,
+                status = CASE
+                    WHEN status = 'Revised — Review RFQs' THEN
+                        CASE
+                            WHEN offer_sent_at IS NOT NULL THEN 'Offer Sent to Customer'
+                            WHEN cost_price_mt IS NOT NULL THEN 'Cost & Offer Ready'
+                            WHEN EXISTS (SELECT 1 FROM supplier_quotes sq JOIN rfqs r ON r.id = sq.rfq_id WHERE r.enquiry_id = %s) THEN 'Quotes Received'
+                            WHEN EXISTS (SELECT 1 FROM rfqs r WHERE r.enquiry_id = %s) THEN 'RFQ Sent'
+                            ELSE 'Enquiry'
+                        END
+                    ELSE status
+                END
+            WHERE id = %s
+            """,
+            (enquiry_id, enquiry_id, enquiry_id),
+        )
+        log_audit(cur, user["email"], "ENQUIRY_REVISION_REVIEWED_NO_RESEND", enquiry_id, f"rev={enq.get('revision', 1)}")
+        conn.commit()
+        return {"status": "cleared", "id": enquiry_id}
     finally:
         conn.close()
 
@@ -3448,8 +4544,10 @@ def _split_csv_tokens(raw: Optional[str]) -> list:
     return [tok.strip() for tok in (raw or "").split(",") if tok and tok.strip()]
 
 
-def _match_suppliers_for_enquiry(cur, enq: dict) -> dict:
-    req_port = (enq.get("port") or "").strip()
+def _match_suppliers_for_enquiry(cur, enq: dict, target_port: Optional[str] = None) -> dict:
+    req_port_raw = (target_port if target_port is not None else (enq.get("port") or "")).strip()
+    req_ports = _split_csv_tokens(req_port_raw)
+    req_ports_l = [p.lower() for p in req_ports]
     cur.execute("SELECT fuel_grade FROM enquiry_lines WHERE enquiry_id = %s ORDER BY id ASC", (enq["id"],))
     line_rows = cur.fetchall()
     req_grades = []
@@ -3482,9 +4580,12 @@ def _match_suppliers_for_enquiry(cur, enq: dict) -> dict:
         sup_ports_l = [p.lower() for p in sup_ports]
         sup_grades = [g.upper() for g in _split_csv_tokens(sup.get("fuel_grades"))]
 
-        port_match = True if not req_port else (req_port.lower() in sup_ports_l)
+        matched_ports = [p for p in req_ports if p.lower() in sup_ports_l]
+        missing_ports = [p for p in req_ports if p.lower() not in sup_ports_l]
+        port_match = True if not req_ports_l else len(matched_ports) > 0
         matched_grades = [g for g in req_grades if g in sup_grades]
         missing_grades = [g for g in req_grades if g not in sup_grades]
+        ports_label = ", ".join(matched_ports) if matched_ports else (req_port_raw or "port")
 
         if not valid_email:
             match_level = "MISMATCH"
@@ -3492,22 +4593,24 @@ def _match_suppliers_for_enquiry(cur, enq: dict) -> dict:
         elif not port_match:
             match_level = "MISMATCH"
             ports_disp = ", ".join(sup_ports) if sup_ports else "none"
-            match_reason = f"Port mismatch ({req_port} required; supports {ports_disp})"
+            match_reason = f"Port mismatch ({req_port_raw} required; supports {ports_disp})"
         elif req_grades and not matched_grades:
             match_level = "MISMATCH"
             grades_disp = ", ".join(sup_grades) if sup_grades else "none"
             match_reason = f"Grade mismatch (needs {', '.join(req_grades)}; supplies {grades_disp})"
         elif missing_grades:
             match_level = "PARTIAL"
-            match_reason = f"Matches {req_port or 'port'} • Supplies {', '.join(matched_grades)} (missing {', '.join(missing_grades)})"
+            match_reason = f"Matches {ports_label} • Supplies {', '.join(matched_grades)} (missing {', '.join(missing_grades)})"
         else:
             match_level = "FULL"
-            match_reason = f"Matches {req_port or 'port'} & all grades ({', '.join(matched_grades) or 'any'})"
+            match_reason = f"Matches {ports_label} & all grades ({', '.join(matched_grades) or 'any'})"
 
         results.append({
             **sup,
             "valid_email": valid_email,
             "port_match": port_match,
+            "matched_ports": matched_ports,
+            "missing_ports": missing_ports,
             "matched_grades": matched_grades,
             "missing_grades": missing_grades,
             "match_level": match_level,
@@ -3516,10 +4619,11 @@ def _match_suppliers_for_enquiry(cur, enq: dict) -> dict:
         })
 
     rank = {"FULL": 0, "PARTIAL": 1, "MISMATCH": 2}
-    results.sort(key=lambda item: (rank.get(item["match_level"], 3), -len(item["matched_grades"]), (item.get("name") or "").lower()))
+    results.sort(key=lambda item: (rank.get(item["match_level"], 3), -len(item.get("matched_ports") or []), -len(item["matched_grades"]), (item.get("name") or "").lower()))
     return {
         "enquiry_id": enq["id"],
-        "required_port": req_port,
+        "required_port": req_port_raw,
+        "required_ports": req_ports,
         "required_grades": req_grades,
         "suppliers": results,
     }
@@ -3597,12 +4701,12 @@ def add_supplier(req: SupplierCreate, user: dict = Depends(require_auth)):
 
 
 @app.get("/api/enquiries/{enquiry_id}/matching-suppliers")
-def get_matching_suppliers_for_enquiry(enquiry_id: str, user: dict = Depends(require_auth)):
+def get_matching_suppliers_for_enquiry(enquiry_id: str, port: Optional[str] = None, user: dict = Depends(require_auth)):
     conn = get_db()
     try:
         cur = conn.cursor()
         enq = _assert_record_owner(cur, "enquiries", enquiry_id, user["email"], "Enquiry")
-        return _match_suppliers_for_enquiry(cur, enq)
+        return _match_suppliers_for_enquiry(cur, enq, target_port=port)
     finally:
         conn.close()
 
@@ -3714,24 +4818,51 @@ def send_real_rfq_email(req: SendRfqRequest, user: dict = Depends(require_auth))
             raise HTTPException(status_code=403, detail="Access denied: you do not own this RFQ.")
 
         enq_rev = 1
+        enq_ports_list = []
+        target_port = (req.port or "").strip()
         if req.enquiry_id:
             erow = _assert_record_owner(cur, "enquiries", req.enquiry_id, user["email"], "Enquiry")
             if erow and erow.get("revision"):
                 enq_rev = int(erow["revision"])
+            if erow:
+                enq_ports_list = _split_csv_tokens(erow.get("port"))
 
-        # Prevent sending duplicate/another RFQ mail to suppliers already emailed for this enquiry revision
+        # Prevent sending duplicate/another RFQ mail when every requested grade for (enquiry, revision, port) was already sent
         if req.enquiry_id and seen_emails:
+            req_grades_upper = {g.strip().upper() for g in _split_csv_tokens(req.fuel_grade) if g.strip()} or {"VLSFO"}
             cur.execute(
-                "SELECT id FROM rfqs WHERE enquiry_id = %s AND COALESCE(enquiry_revision, 1) = %s AND LOWER(COALESCE(owner_email, '')) = LOWER(%s) ORDER BY created_at DESC",
-                (req.enquiry_id, enq_rev, owner_l),
+                """
+                SELECT id, fuel_grade FROM rfqs
+                WHERE enquiry_id = %s
+                  AND COALESCE(enquiry_revision, 1) = %s
+                  AND LOWER(TRIM(COALESCE(port, ''))) = LOWER(TRIM(%s))
+                  AND LOWER(COALESCE(owner_email, '')) = LOWER(%s)
+                  AND COALESCE(dispatch_status, 'SENT') <> 'FAILED'
+                ORDER BY created_at DESC
+                """,
+                (req.enquiry_id, enq_rev, target_port, owner_l),
             )
-            already_sent_map = {}
+            covered_by_email = {}
             for er in cur.fetchall():
+                er_grades = {
+                    g.strip().upper()
+                    for g in _get_rfq_requested_grades(cur, er["id"], er.get("fuel_grade") or "")
+                    if g.strip()
+                }
+                if not er_grades:
+                    er_grades = {(er.get("fuel_grade") or "VLSFO").strip().upper()}
                 cur.execute("SELECT supplier_email FROM rfq_suppliers WHERE rfq_id = %s", (er["id"],))
                 for sr in cur.fetchall():
                     em_l = (sr["supplier_email"] or "").strip().lower()
-                    if em_l and em_l not in already_sent_map:
-                        already_sent_map[em_l] = er["id"]
+                    if not em_l:
+                        continue
+                    entry = covered_by_email.setdefault(em_l, {"grades": set(), "rfq_id": er["id"]})
+                    entry["grades"].update(er_grades)
+            already_sent_map = {
+                em_l: entry["rfq_id"]
+                for em_l, entry in covered_by_email.items()
+                if req_grades_upper.issubset(entry["grades"])
+            }
             new_suppliers = [s for s in unique_suppliers if s["email"].lower() not in already_sent_map]
             if not new_suppliers:
                 existing_rfq_id = next(iter(already_sent_map.values()), "")
@@ -3806,11 +4937,30 @@ def send_real_rfq_email(req: SendRfqRequest, user: dict = Depends(require_auth))
         if req.enquiry_id:
             cur.execute(
                 """
-                UPDATE enquiries
-                SET status = 'RFQ Sent'
-                WHERE id = %s AND status IN ('Enquiry', 'CREATED')
+                SELECT DISTINCT LOWER(TRIM(COALESCE(port, ''))) AS sent_port
+                FROM rfqs
+                WHERE enquiry_id = %s
+                  AND COALESCE(enquiry_revision, 1) = %s
+                  AND COALESCE(dispatch_status, 'SENT') <> 'FAILED'
                 """,
-                (req.enquiry_id,),
+                (req.enquiry_id, enq_rev),
+            )
+            sent_ports_rev = {r["sent_port"] for r in cur.fetchall() if r.get("sent_port")}
+            all_ports_covered = (
+                len(enq_ports_list) <= 1
+                or all(p.lower() in sent_ports_rev for p in enq_ports_list)
+            )
+            cur.execute(
+                """
+                UPDATE enquiries
+                SET revised_rfq_required = CASE WHEN %s THEN FALSE ELSE revised_rfq_required END,
+                    status = CASE
+                        WHEN status IN ('Enquiry', 'CREATED', 'Revision Requested', 'Revised — Review RFQs') THEN 'RFQ Sent'
+                        ELSE status
+                    END
+                WHERE id = %s
+                """,
+                (all_ports_covered, req.enquiry_id),
             )
 
         mailbox_cfg = get_mailbox_config(cur, user["email"])
@@ -3898,6 +5048,71 @@ def retry_rfq_send(rfq_id: str, req: Optional[RetryRfqRequest] = None, user: dic
         "rfq_id": rfq_id,
         "recipients": [p[0] for p in recipient_pairs],
     }
+
+
+def _get_rfq_requested_grades(cur, rfq_id: str, fallback_fuel_grade: str = "") -> List[str]:
+    cur.execute("SELECT fuel_grade FROM rfq_lines WHERE rfq_id = %s ORDER BY id ASC", (rfq_id,))
+    grades = []
+    seen = set()
+    for row in cur.fetchall():
+        g = (row.get("fuel_grade") or "").strip().upper()
+        if g and g not in seen:
+            seen.add(g)
+            grades.append(g)
+    if not grades and fallback_fuel_grade:
+        for tok in _split_csv_tokens(fallback_fuel_grade):
+            g = tok.strip().upper()
+            if g and g not in seen:
+                seen.add(g)
+                grades.append(g)
+    return grades
+
+
+def _reconcile_rfq_quote_coverage(cur, rfq_id: Optional[str]):
+    """Update rfqs.status based on whether all requested grades have received quotes or acceptance."""
+    if not rfq_id:
+        return
+    cur.execute("SELECT fuel_grade FROM rfqs WHERE id = %s", (rfq_id,))
+    rfq_row = cur.fetchone()
+    if not rfq_row:
+        return
+    req_grades = _get_rfq_requested_grades(cur, rfq_id, rfq_row.get("fuel_grade") or "")
+    req_set = set(req_grades)
+
+    cur.execute(
+        """
+        SELECT fuel_grade, quoted_price_mt, status
+        FROM supplier_quotes
+        WHERE rfq_id = %s
+          AND COALESCE(is_latest, TRUE) = TRUE
+          AND COALESCE(status, '') <> 'Withdrawn'
+        """,
+        (rfq_id,),
+    )
+    rows = cur.fetchall()
+    quoted_grades = set()
+    accepted_grades = set()
+    has_any_reply = False
+    for r in rows:
+        has_any_reply = True
+        g = (r.get("fuel_grade") or "").split(",")[0].strip().upper()
+        if req_set and g not in req_set:
+            continue
+        if float(r.get("quoted_price_mt") or 0) > 0:
+            quoted_grades.add(g)
+        if r.get("status") == "ACCEPTED":
+            accepted_grades.add(g)
+
+    if req_grades and all(g in accepted_grades for g in req_grades):
+        next_rfq_status = "Completed"
+    elif not has_any_reply and not quoted_grades:
+        next_rfq_status = "Awaiting Reply"
+    elif req_grades and any(g not in quoted_grades for g in req_grades):
+        next_rfq_status = "Partially Quoted"
+    else:
+        next_rfq_status = "Reply Received"
+
+    cur.execute("UPDATE rfqs SET status = %s WHERE id = %s", (next_rfq_status, rfq_id))
 
 
 def _reconcile_enquiry_after_rfq_or_quote_change(cur, enquiry_id: Optional[str]):
@@ -4069,11 +5284,10 @@ def update_quote_details(quote_id: str, req: QuoteDetailsUpdate, user: dict = De
             (target_rfq_id, new_grade, new_price, new_currency, new_validity, new_terms, new_margin, new_selling, new_qty, new_shortfall, new_att_summary, new_reviewed, new_ambiguous, quote_id),
         )
 
-        if target_rfq_id != old_rfq_id:
-            cur.execute("UPDATE rfqs SET status = 'Reply Received' WHERE id = %s AND status = 'Awaiting Reply'", (target_rfq_id,))
-            cur.execute("SELECT COUNT(*) AS cnt FROM supplier_quotes WHERE rfq_id = %s", (old_rfq_id,))
-            if cur.fetchone()["cnt"] == 0:
-                cur.execute("UPDATE rfqs SET status = 'Awaiting Reply' WHERE id = %s", (old_rfq_id,))
+        if target_rfq_id:
+            _reconcile_rfq_quote_coverage(cur, target_rfq_id)
+        if old_rfq_id and old_rfq_id != target_rfq_id:
+            _reconcile_rfq_quote_coverage(cur, old_rfq_id)
 
         # If this quote is currently accepted, keep linked enquiry prices synced
         if q["status"] == "ACCEPTED":
@@ -4098,18 +5312,11 @@ def delete_quote(quote_id: str, user: dict = Depends(require_auth)):
         cur.execute("DELETE FROM supplier_quotes WHERE id = %s", (quote_id,))
         if q_row:
             rfq_id = q_row["rfq_id"]
-            cur.execute("SELECT COUNT(*) AS cnt FROM supplier_quotes WHERE rfq_id = %s", (rfq_id,))
-            remaining = cur.fetchone()["cnt"]
+            _reconcile_rfq_quote_coverage(cur, rfq_id)
             if q_row["status"] == "ACCEPTED":
-                cur.execute(
-                    "UPDATE rfqs SET status = %s WHERE id = %s",
-                    ("Reply Received" if remaining > 0 else "Awaiting Reply", rfq_id),
-                )
                 cur.execute("SELECT enquiry_id FROM rfqs WHERE id = %s", (rfq_id,))
                 rfq = cur.fetchone()
                 _reconcile_enquiry_after_rfq_or_quote_change(cur, rfq["enquiry_id"] if rfq else None)
-            elif remaining == 0:
-                cur.execute("UPDATE rfqs SET status = 'Awaiting Reply' WHERE id = %s", (rfq_id,))
         log_audit(cur, user["email"], "QUOTE_DELETED", quote_id)
         conn.commit()
         return {"status": "deleted", "id": quote_id}
@@ -4160,7 +5367,8 @@ def accept_supplier_quote(req: AcceptQuoteRequest, user: dict = Depends(require_
                 detail=f"Cannot accept {quote_grade}: this RFQ only requested {', '.join(sorted(expected_grades))}. Reassign or delete this mismatched quote.",
             )
 
-        # Reset previously accepted quotes ONLY for the same fuel grade (across this enquiry's RFQs, or this RFQ)
+        # Reset previously accepted quotes ONLY for the same (port, fuel_grade) on this enquiry (or this RFQ)
+        rfq_port_val = (rfq.get("port") or "").strip() if rfq else ""
         if rfq and rfq.get("enquiry_id"):
             cur.execute(
                 """
@@ -4169,10 +5377,11 @@ def accept_supplier_quote(req: AcceptQuoteRequest, user: dict = Depends(require_
                 FROM rfqs r
                 WHERE sq.rfq_id = r.id
                   AND r.enquiry_id = %s
+                  AND LOWER(TRIM(COALESCE(r.port, ''))) = LOWER(TRIM(%s))
                   AND sq.status = 'ACCEPTED'
                   AND UPPER(SPLIT_PART(COALESCE(sq.fuel_grade, ''), ',', 1)) = %s
                 """,
-                (rfq["enquiry_id"], quote_grade),
+                (rfq["enquiry_id"], rfq_port_val, quote_grade),
             )
         else:
             cur.execute(
@@ -4198,7 +5407,7 @@ def accept_supplier_quote(req: AcceptQuoteRequest, user: dict = Depends(require_
             """,
             (margin, selling_price, req.quote_id),
         )
-        cur.execute("UPDATE rfqs SET status = 'Completed' WHERE id = %s", (quote["rfq_id"],))
+        _reconcile_rfq_quote_coverage(cur, quote["rfq_id"])
 
         if rfq and rfq["enquiry_id"]:
             _reconcile_enquiry_after_rfq_or_quote_change(cur, rfq["enquiry_id"])
@@ -4226,7 +5435,8 @@ def upsert_market_price(req: MarketPriceUpdate, user: dict = Depends(require_aut
         now_iso = now_local_iso()
         port_s = req.port.strip()
         grade_s = req.fuel_grade.strip().upper()
-        mid = f"MKT-{port_s[:3].upper()}-{grade_s}"
+        port_slug = re.sub(r"[^A-Z0-9]", "", port_s.upper())[:6] or "PORT"
+        mid = f"MKT-{port_slug}-{grade_s}"
         cur.execute(
             """
             INSERT INTO market_prices (id, port, fuel_grade, market_price_mt, currency, source, updated_at)
@@ -4246,6 +5456,30 @@ def upsert_market_price(req: MarketPriceUpdate, user: dict = Depends(require_aut
         conn.close()
 
 
+@app.post("/api/market-prices/sync-live")
+def sync_live_market_prices(user: dict = Depends(require_auth)):
+    conn = get_db()
+    try:
+        try:
+            records, summary_source = _sync_live_market_prices_db(conn)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Could not fetch live market prices: {exc}")
+        if not records:
+            raise HTTPException(status_code=502, detail="Live market feed returned no price entries.")
+        cur = conn.cursor()
+        log_audit(cur, user["email"], "MARKET_PRICES_SYNCED", "MARKET", f"count={len(records)}; source={summary_source}")
+        conn.commit()
+        cur.execute("SELECT * FROM market_prices ORDER BY port ASC, fuel_grade ASC")
+        return {
+            "status": "synced",
+            "updated_count": len(records),
+            "source": summary_source,
+            "prices": [dict(r) for r in cur.fetchall()],
+        }
+    finally:
+        conn.close()
+
+
 @app.post("/api/enquiries/{enquiry_id}/send-offer")
 def send_offer_to_customer(enquiry_id: str, req: SendOfferRequest, user: dict = Depends(require_auth)):
     customer_email = (req.customer_email or "").strip()
@@ -4256,7 +5490,9 @@ def send_offer_to_customer(enquiry_id: str, req: SendOfferRequest, user: dict = 
     try:
         cur = conn.cursor()
         enq = _assert_record_owner(cur, "enquiries", enquiry_id, user["email"], "Enquiry")
-        if enq.get("offer_sent_at") or enq.get("confirmed_at"):
+        if enq.get("confirmed_at"):
+            raise HTTPException(status_code=400, detail="Enquiry is already confirmed.")
+        if enq.get("offer_sent_at") and enq.get("status") not in ("Revision Requested", "Revised — Review RFQs"):
             raise HTTPException(status_code=400, detail="Offer already sent to customer")
 
         cost_price = float(enq["cost_price_mt"] or 0.0)
@@ -4490,19 +5726,25 @@ def confirm_winning_suppliers(enquiry_id: str, req: ConfirmSuppliersRequest, use
             rfq_id = grp["rfq_id"]
             grade_names = []
             grade_lines = []
+            port_names = []
             for q in grp["quotes"]:
                 g = (q.get("fuel_grade") or "VLSFO").split(",")[0].strip().upper()
+                q_port = (q.get("rfq_port") or enq.get("port") or "").strip()
                 if g not in grade_names:
                     grade_names.append(g)
+                if q_port and q_port not in port_names:
+                    port_names.append(q_port)
                 q_qty = q.get("offered_qty_mt") or enq.get("min_qty") or ""
                 qty_label = f"{q_qty} {enq.get('uom') or 'MT'}" if q_qty else f"{enq.get('uom') or 'MT'}"
+                port_prefix = f"[{q_port}] " if len(_split_csv_tokens(enq.get("port"))) > 1 and q_port else ""
                 grade_lines.append(
-                    f"  • {g} ({qty_label}): {q.get('currency') or 'USD'} {float(q.get('quoted_price_mt') or 0):.2f} / {enq.get('uom') or 'MT'}"
+                    f"  • {port_prefix}{g} ({qty_label}): {q.get('currency') or 'USD'} {float(q.get('quoted_price_mt') or 0):.2f} / {enq.get('uom') or 'MT'}"
                 )
 
+            ports_header = ", ".join(port_names) if port_names else (enq.get("port") or "")
             ov = override_map.get(em_l)
             subj = (ov.subject if ov and ov.subject.strip() else "") or (
-                f"Re: RFQ [{rfq_id}] - Order Confirmation ({', '.join(grade_names)}) - {enq.get('vessel_name') or 'TBN'} ({enq.get('port')})"
+                f"Re: RFQ [{rfq_id}] - Order Confirmation ({', '.join(grade_names)}) - {enq.get('vessel_name') or 'TBN'} ({ports_header})"
             )
             imo_str = f" (IMO: {enq['imo']})" if enq.get("imo") else ""
             body = (ov.body if ov and ov.body.strip() else "") or "\n".join(
@@ -4511,7 +5753,7 @@ def confirm_winning_suppliers(enquiry_id: str, req: ConfirmSuppliersRequest, use
                     "",
                     f"Please treat this email as our firm order confirmation referencing {rfq_id} ({enquiry_id}):",
                     f"- Vessel: {enq.get('vessel_name') or 'TBN'}{imo_str}",
-                    f"- Port: {enq.get('port') or ''}",
+                    f"- Port: {ports_header}",
                     f"- Awarded Grade(s) & Agreed Cost ({len(grade_lines)}):",
                     *grade_lines,
                     f"- Validity / Terms: {grp['quotes'][0].get('validity') or 'As quoted'} | {grp['quotes'][0].get('terms') or 'As quoted'}",

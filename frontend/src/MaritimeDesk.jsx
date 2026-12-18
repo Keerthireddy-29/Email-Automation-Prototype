@@ -54,6 +54,25 @@ const DEFAULT_GRADE_SPECS = {
   MGO: 'ISO 8217 DMA 0.10% S',
   LSMGO: 'ISO 8217 DMA 0.10% S',
   ULSFO: 'ISO 8217 RMG 0.10% S',
+  LNG: 'ISO 16903 LNG Marine Fuel',
+  B24: 'B24 Biofuel Blend (24% FAME)',
+  B30: 'B30 Biofuel Blend (30% FAME)',
+};
+
+const EMAIL_CATEGORY_META = {
+  NEW_ENQUIRY: { label: 'New Enquiry', cls: 'bg-blue-50 text-blue-800 border-blue-200' },
+  AVAILABILITY_ENQUIRY: { label: 'Availability', cls: 'bg-sky-50 text-sky-800 border-sky-200' },
+  QUOTATION_NEGOTIATION: { label: 'Negotiation', cls: 'bg-amber-50 text-amber-900 border-amber-300' },
+  ORDER_CONFIRMATION: { label: 'Order Confirmation', cls: 'bg-emerald-50 text-emerald-800 border-emerald-300' },
+  DELIVERY_SCHEDULE: { label: 'Delivery Schedule', cls: 'bg-cyan-50 text-cyan-800 border-cyan-200' },
+  CANCELLATION_REQUEST: { label: 'Cancellation', cls: 'bg-red-50 text-red-800 border-red-300' },
+  QUANTITY_AMENDMENT: { label: 'Qty Amendment', cls: 'bg-amber-100 text-amber-900 border-amber-300' },
+  ETA_AMENDMENT: { label: 'ETA Change', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+  CREDIT_TERMS_ENQUIRY: { label: 'Credit Terms', cls: 'bg-violet-50 text-violet-800 border-violet-200' },
+  QUALITY_COMPLAINT: { label: 'Quality Complaint', cls: 'bg-rose-100 text-rose-900 border-rose-300' },
+  INVOICE_BDN_ENQUIRY: { label: 'Invoice / BDN', cls: 'bg-slate-100 text-slate-800 border-slate-300' },
+  CONTRACT_ENQUIRY: { label: 'Long-Term Contract', cls: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
+  ALTERNATIVE_FUEL_ENQUIRY: { label: 'LNG / Biofuel', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
 };
 
 function formatQtyRange(minQty, maxQty, uom = 'MT') {
@@ -115,43 +134,57 @@ function extractEnquiryFromEmail(email, portsList = [], customersList = []) {
   const vesselLabelMatch = text.match(/\bVessel(?:\s*Name)?\s*[:\-]\s*([A-Za-z0-9\s.'-]+?)(?=\s*(?:\(|\bIMO\b|\bPort\b|\bETA\b|\r?\n|$))/i);
   const vesselMvMatch = text.match(/\b(?:MV|M\/V)\.?\s+([A-Za-z0-9\s.'-]+?)(?=\s*(?:\(|\bIMO\b|\bPort\b|\bETA\b|\r?\n|$))/i);
   const vesselMatch = vesselLabelMatch || vesselMvMatch;
-  const portMatch = portsList.find((p) => new RegExp(`\\b${p}\\b`, 'i').test(text)) || '';
-  const qtyRange = text.match(/(\d{2,4})\s*(?:-|to|–)\s*(\d{2,4})\s*MT/i);
-  const singleQty = text.match(/(\d{2,4})\s*MT/i);
-  const fallbackMin = qtyRange ? Number(qtyRange[1]) : singleQty ? Number(singleQty[1]) : '';
-  const fallbackMax = qtyRange ? Number(qtyRange[2]) : singleQty ? Number(singleQty[1]) : '';
+  const matchedPorts = portsList
+    .map((p) => {
+      const escaped = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const m = new RegExp(`\\b${escaped}\\b`, 'i').exec(text);
+      return m ? { port: p, idx: m.index } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.idx - b.idx)
+    .map((item) => item.port);
+  const portMatch = Array.from(new Set(matchedPorts)).join(', ');
+  const qtySourceText = (() => {
+    const revSec = text.match(/Revised\s+requirement\s*[:\-]?([\s\S]+?)(?:\bPort\b|\bETA\b|\bPlease\b|$)/i);
+    return revSec ? revSec[1] : text;
+  })();
+  const qtyRange = qtySourceText.match(/(\d[\d,]{1,6})\s*(?:-|to|–)\s*(\d[\d,]{1,6})\s*MT/i);
+  const singleQty = qtySourceText.match(/(\d[\d,]{1,6})\s*MT/i);
+  const parseNum = (s) => (s ? Number(String(s).replace(/,/g, '')) : '');
+  const fallbackMin = qtyRange ? parseNum(qtyRange[1]) : singleQty ? parseNum(singleQty[1]) : '';
+  const fallbackMax = qtyRange ? parseNum(qtyRange[2]) : singleQty ? parseNum(singleQty[1]) : '';
 
-  const gradeTokens = [...text.matchAll(/\b(VLSFO|HSFO|MGO|LSMGO|ULSFO)\b/gi)];
+  const gradeTokens = [...qtySourceText.matchAll(/\b(VLSFO|HSFO|MGO|LSMGO|ULSFO|LNG|B24|B30)\b/gi)];
   const gradeLineMap = new Map();
   gradeTokens.forEach((tok, idx) => {
     const grade = tok[1].toUpperCase();
     const tokStart = tok.index ?? 0;
     const tokEnd = tokStart + tok[0].length;
-    const nlNext = text.indexOf('\n', tokEnd);
-    const nextTokStart = idx + 1 < gradeTokens.length ? (gradeTokens[idx + 1].index ?? text.length) : text.length;
-    const afterEnd = Math.min(nlNext === -1 ? text.length : nlNext, nextTokStart);
-    const afterSlice = text.slice(tokEnd, afterEnd);
+    const nlNext = qtySourceText.indexOf('\n', tokEnd);
+    const nextTokStart = idx + 1 < gradeTokens.length ? (gradeTokens[idx + 1].index ?? qtySourceText.length) : qtySourceText.length;
+    const afterEnd = Math.min(nlNext === -1 ? qtySourceText.length : nlNext, nextTokStart);
+    const afterSlice = qtySourceText.slice(tokEnd, afterEnd);
 
-    const nlPrev = text.lastIndexOf('\n', tokStart);
+    const nlPrev = qtySourceText.lastIndexOf('\n', tokStart);
     const prevTokEnd = idx > 0 ? ((gradeTokens[idx - 1].index ?? 0) + gradeTokens[idx - 1][0].length) : 0;
-    const beforeSlice = text.slice(Math.max(nlPrev === -1 ? 0 : nlPrev + 1, prevTokEnd), tokStart);
+    const beforeSlice = qtySourceText.slice(Math.max(nlPrev === -1 ? 0 : nlPrev + 1, prevTokEnd), tokStart);
 
     const matchQty = (frag) => {
-      const r = frag.match(/(\d{2,4})\s*(?:-|to|–)\s*(\d{2,4})\s*MT/i);
-      if (r) return { min: Number(r[1]), max: Number(r[2]) };
-      const s = frag.match(/(\d{2,4})\s*MT/i);
-      if (s) return { min: Number(s[1]), max: Number(s[1]) };
+      const r = frag.match(/(\d[\d,]{1,6})\s*(?:-|to|–)\s*(\d[\d,]{1,6})\s*MT/i);
+      if (r) return { min: parseNum(r[1]), max: parseNum(r[2]) };
+      const s = frag.match(/(\d[\d,]{1,6})\s*MT/i);
+      if (s) return { min: parseNum(s[1]), max: parseNum(s[1]) };
       return null;
     };
     let foundQty = matchQty(afterSlice) || matchQty(beforeSlice);
     if (!foundQty && nlNext !== -1 && nlNext < nextTokStart) {
       // Handle table/column emails like "VLSFO\n\n150 MT\n\nHSFO\n\n100 MT"
-      const betweenGrades = text.slice(nlNext, nextTokStart);
-      const nextLineQty = betweenGrades.match(/^\s*(?:(\d{2,4})\s*(?:-|to|–)\s*(\d{2,4})|(\d{2,4}))\s*MT\b/i);
+      const betweenGrades = qtySourceText.slice(nlNext, nextTokStart);
+      const nextLineQty = betweenGrades.match(/^\s*(?:(\d[\d,]{1,6})\s*(?:-|to|–)\s*(\d[\d,]{1,6})|(\d[\d,]{1,6}))\s*MT\b/i);
       if (nextLineQty) {
         foundQty = nextLineQty[1]
-          ? { min: Number(nextLineQty[1]), max: Number(nextLineQty[2]) }
-          : { min: Number(nextLineQty[3]), max: Number(nextLineQty[3]) };
+          ? { min: parseNum(nextLineQty[1]), max: parseNum(nextLineQty[2]) }
+          : { min: parseNum(nextLineQty[3]), max: parseNum(nextLineQty[3]) };
       }
     }
     const existing = gradeLineMap.get(grade);
@@ -192,19 +225,32 @@ function extractEnquiryFromEmail(email, portsList = [], customersList = []) {
       (effectiveSenderEmail && effectiveSenderEmail.toLowerCase() === (c.email || '').toLowerCase())
   );
 
+  const deliveryType = /\bex[\-\s]?pipe\b/i.test(text)
+    ? 'Ex-Pipe'
+    : /\btruck\b/i.test(text)
+    ? 'Truck'
+    : 'Barge';
+  const etaIso = email.extracted?.eta || '';
+  const priority = email.priority || email.extracted?.priority || (/\b(?:urgent|urgently|asap|immediate|emergency|critical)\b/i.test(text) ? 'Urgent' : 'Normal');
+  const enquiryType = email.extracted?.enquiry_type || EMAIL_CATEGORY_META[email.email_category]?.label || 'New Bunker Enquiry';
+
   return {
     customer_name: matchedCustomer ? matchedCustomer.name : effectiveSenderName || '',
     contact_name: matchedCustomer ? matchedCustomer.contact : effectiveSenderName || '',
     contact_email: effectiveSenderEmail || (matchedCustomer ? matchedCustomer.email : '') || '',
-    vessel_name: vesselMatch ? vesselMatch[1].trim() : '',
-    imo: imoMatch ? imoMatch[1] : '',
-    port: portMatch,
+    vessel_name: email.extracted?.vessel_name || (vesselMatch ? vesselMatch[1].trim() : ''),
+    imo: email.extracted?.imo_number || (imoMatch ? imoMatch[1] : ''),
+    port: email.extracted?.port || portMatch,
+    delivery_type: deliveryType,
+    eta_from: etaIso ? `${etaIso}T08:00` : '',
     fuel_grade: uniqueGrades.join(', '),
     product_lines,
     min_qty: product_lines[0]?.min_qty ?? fallbackMin,
     max_qty: product_lines[0]?.max_qty ?? fallbackMax,
     currency: 'USD',
     payment_term: matchedCustomer ? matchedCustomer.term : '30 Days',
+    priority,
+    enquiry_type: enquiryType,
     source_email_id: email.id,
   };
 }
@@ -226,6 +272,9 @@ function createDefaultEnquiryForm() {
     currency: 'USD',
     payment_term: '30 Days',
     remarks: '',
+    revision_note: '',
+    priority: 'Normal',
+    enquiry_type: 'New Bunker Enquiry',
     source_email_id: null,
   };
 }
@@ -301,6 +350,15 @@ export default function MaritimeDesk() {
   const [createEnquiryAttempted, setCreateEnquiryAttempted] = useState(false);
   const [editingDraftId, setEditingDraftId] = useState(null);
   const [editingEnquiryId, setEditingEnquiryId] = useState(null);
+  const [customFuelGrades, setCustomFuelGrades] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('maritime_custom_fuel_grades') || '[]');
+      return Array.isArray(saved) ? saved.filter(Boolean) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [supNewFuelInput, setSupNewFuelInput] = useState('');
 
   // Supplier & Customer Form State
   const [supForm, setSupForm] = useState({
@@ -324,6 +382,11 @@ export default function MaritimeDesk() {
 
   // RFQ Dispatch State
   const [rfqSupplierEmails, setRfqSupplierEmails] = useState([]);
+  const [rfqTargetPort, setRfqTargetPort] = useState('');
+  const [rfqSelectedGrades, setRfqSelectedGrades] = useState([]);
+  const [rfqRouteAllSuppliersAllPorts, setRfqRouteAllSuppliersAllPorts] = useState(false);
+  const [rfqPreviewExpanded, setRfqPreviewExpanded] = useState(false);
+  const [rfqPreviewPort, setRfqPreviewPort] = useState('');
   const [rfqSupplierSearch, setRfqSupplierSearch] = useState('');
   const [showAllRfqSuppliers, setShowAllRfqSuppliers] = useState(false);
   const [sendingRfq, setSendingRfq] = useState(false);
@@ -334,6 +397,7 @@ export default function MaritimeDesk() {
   const [supplierConfirmations, setSupplierConfirmations] = useState([]);
   const [marketPrices, setMarketPrices] = useState([]);
   const [marketEditVal, setMarketEditVal] = useState('');
+  const [syncingMarketPrices, setSyncingMarketPrices] = useState(false);
   const [offerModal, setOfferModal] = useState(null);
   const [sendingOffer, setSendingOffer] = useState(false);
   const [supplierConfirmModal, setSupplierConfirmModal] = useState(null);
@@ -342,12 +406,16 @@ export default function MaritimeDesk() {
   // Intake & Inbox Review State
   const [showIntakeModal, setShowIntakeModal] = useState(false);
   const [intakeForm, setIntakeForm] = useState({ sender_name: '', sender_email: '', subject: '', body: '' });
+  const [intakePdfFile, setIntakePdfFile] = useState(null);
   const [showSourceEmailInForm, setShowSourceEmailInForm] = useState(false);
-  const [inboxMainTab, setInboxMainTab] = useState('quotes');
+  const [inboxMainTab, setInboxMainTab] = useState('inquiries');
   const [quotesSubTab, setQuotesSubTab] = useState('needs_review');
   const [reviewQuoteModal, setReviewQuoteModal] = useState(null);
   const [savingReview, setSavingReview] = useState(false);
   const [readItems, setReadItems] = useState({});
+  const [inboxCategoryFilter, setInboxCategoryFilter] = useState('ALL');
+  const [emailReplyModal, setEmailReplyModal] = useState(null);
+  const [sendingEmailReply, setSendingEmailReply] = useState(false);
 
   const notify = (msg, type = 'success') => {
     setToast({ msg, type });
@@ -681,6 +749,12 @@ export default function MaritimeDesk() {
       setReadItems({});
     }
     loadState();
+    authFetch(`${API_BASE}/market-prices/sync-live`, { method: 'POST' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.prices?.length) setMarketPrices(data.prices);
+      })
+      .catch(() => {});
     const interval = setInterval(loadState, 5000);
     return () => clearInterval(interval);
   }, [userEmail]);
@@ -997,6 +1071,7 @@ export default function MaritimeDesk() {
       currency: selectedEnquiry.currency || 'USD',
       payment_term: selectedEnquiry.payment_term || '30 Days',
       remarks: selectedEnquiry.remarks || '',
+      revision_note: '',
       source_email_id: selectedEnquiry.source_email_id || null,
     });
     setProductRows(existingLines.map((line, idx) => ({
@@ -1012,6 +1087,58 @@ export default function MaritimeDesk() {
     setEditingEnquiryId(selectedEnquiry.id);
     setCreateEnquiryAttempted(false);
     setSelectedEmail(null);
+    navigateTab('new-enquiry');
+  };
+
+  const openEmailToReviseEnquiry = (emailObj, targetEnquiry) => {
+    if (!emailObj || !targetEnquiry) return;
+    if (emailObj.id) markKeysRead([`e:${emailObj.id}`]);
+    const existingLines = Array.isArray(targetEnquiry.product_lines) && targetEnquiry.product_lines.length > 0
+      ? targetEnquiry.product_lines
+      : [{
+          product: (targetEnquiry.fuel_grade || 'VLSFO').split(',')[0].trim(),
+          spec: '',
+          min_qty: targetEnquiry.min_qty,
+          max_qty: targetEnquiry.max_qty,
+          uom: targetEnquiry.uom || 'MT',
+          remarks: '',
+        }];
+    setSelectedEnquiry(targetEnquiry);
+    setSelectedEmail(emailObj);
+    setShowSourceEmailInForm(true);
+    setEditingDraftId(null);
+    setEditingEnquiryId(targetEnquiry.id);
+    setCreateEnquiryAttempted(false);
+    setForm({
+      ...createDefaultEnquiryForm(),
+      customer_name: targetEnquiry.customer_name || '',
+      contact_name: targetEnquiry.contact_name || '',
+      contact_email: targetEnquiry.contact_email || '',
+      vessel_name: targetEnquiry.vessel_name || '',
+      imo: targetEnquiry.imo || '',
+      port: targetEnquiry.port || '',
+      delivery_location: targetEnquiry.delivery_location || '',
+      delivery_type: targetEnquiry.delivery_type || 'Barge',
+      eta_from: targetEnquiry.eta_from || '',
+      eta_to: targetEnquiry.eta_to || '',
+      etd: targetEnquiry.etd || '',
+      currency: targetEnquiry.currency || 'USD',
+      payment_term: targetEnquiry.payment_term || '30 Days',
+      remarks: targetEnquiry.remarks || '',
+      revision_note: `Customer email update: ${emailObj.subject || 'Updated requirement'}`,
+      priority: targetEnquiry.priority || 'Normal',
+      enquiry_type: targetEnquiry.enquiry_type || 'New Bunker Enquiry',
+      source_email_id: emailObj.id,
+    });
+    setProductRows(existingLines.map((line, idx) => ({
+      id: Date.now() + idx,
+      product: line.product || 'VLSFO',
+      spec: line.spec || DEFAULT_GRADE_SPECS[line.product] || 'ISO 8217:2017',
+      min_qty: line.min_qty ?? '',
+      max_qty: line.max_qty ?? '',
+      uom: line.uom || 'MT',
+      remarks: line.remarks || '',
+    })));
     navigateTab('new-enquiry');
   };
 
@@ -1031,8 +1158,12 @@ export default function MaritimeDesk() {
       vessel_name: extracted.vessel_name,
       imo: extracted.imo,
       port: extracted.port,
+      delivery_type: extracted.delivery_type || 'Barge',
+      eta_from: extracted.eta_from || '',
       currency: extracted.currency,
       payment_term: extracted.payment_term,
+      priority: extracted.priority || 'Normal',
+      enquiry_type: extracted.enquiry_type || 'New Bunker Enquiry',
       source_email_id: emailObj.id,
     });
     const extractedRows =
@@ -1061,6 +1192,43 @@ export default function MaritimeDesk() {
     setTab('email-detail');
   };
 
+  const getAllFuelGradeOptions = (extraValues = []) => {
+    const base = Object.keys(DEFAULT_GRADE_SPECS);
+    const seen = new Set(base.map((g) => g.toUpperCase()));
+    const combined = [...base];
+    const addToken = (tok) => {
+      const cleaned = String(tok || '').trim();
+      if (!cleaned) return;
+      const up = cleaned.toUpperCase();
+      if (!seen.has(up)) {
+        seen.add(up);
+        combined.push(cleaned);
+      }
+    };
+    customFuelGrades.forEach(addToken);
+    enquiries.forEach((e) => splitCsvTokens(e.fuel_grade).forEach(addToken));
+    suppliers.forEach((s) => splitCsvTokens(s.fuel_grades).forEach(addToken));
+    extraValues.forEach(addToken);
+    return combined;
+  };
+
+  const registerCustomFuelGrade = (gradeName) => {
+    const cleaned = String(gradeName || '').trim();
+    if (!cleaned) return;
+    const baseUpper = new Set(Object.keys(DEFAULT_GRADE_SPECS).map((g) => g.toUpperCase()));
+    if (baseUpper.has(cleaned.toUpperCase())) return;
+    setCustomFuelGrades((prev) => {
+      if (prev.some((g) => g.toUpperCase() === cleaned.toUpperCase())) return prev;
+      const next = [...prev, cleaned];
+      try {
+        localStorage.setItem('maritime_custom_fuel_grades', JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
   const getCreateEnquiryErrors = () => ({
     customer_name: !form.customer_name.trim(),
     inquiry_date: !form.inquiry_date,
@@ -1070,7 +1238,7 @@ export default function MaritimeDesk() {
       const minQty = Number(row.min_qty);
       const maxQty = Number(row.max_qty);
       return {
-        product: !row.product,
+        product: !(row.product || '').trim(),
         min_qty: !row.min_qty || !Number.isFinite(minQty) || minQty <= 0,
         max_qty: !row.max_qty || !Number.isFinite(maxQty) || maxQty <= 0 || maxQty < minQty,
       };
@@ -1105,7 +1273,8 @@ export default function MaritimeDesk() {
     const maxQ = Number(primary.max_qty);
     const enqId = editingEnquiryId || `ENQ-2026-${Math.floor(1000 + Math.random() * 9000)}`;
     const editedEnquiry = editingEnquiryId && selectedEnquiry?.id === editingEnquiryId ? selectedEnquiry : null;
-    const uniqueGrades = Array.from(new Set(productRows.map((r) => r.product)));
+    const uniqueGrades = Array.from(new Set(productRows.map((r) => (r.product || '').trim()).filter(Boolean)));
+    uniqueGrades.forEach((g) => registerCustomFuelGrade(g));
     const payload = {
       id: enqId,
       customer_name: form.customer_name.trim(),
@@ -1126,9 +1295,12 @@ export default function MaritimeDesk() {
       currency: form.currency,
       payment_term: form.payment_term,
       remarks: form.remarks,
+      revision_note: form.revision_note || '',
+      priority: form.priority || 'Normal',
+      enquiry_type: form.enquiry_type || 'New Bunker Enquiry',
       source_email_id: form.source_email_id,
       product_lines: productRows.map((r) => ({
-        product: r.product,
+        product: (r.product || '').trim(),
         spec: r.spec,
         min_qty: Number(r.min_qty),
         max_qty: Number(r.max_qty),
@@ -1148,6 +1320,7 @@ export default function MaritimeDesk() {
         notify(err.detail || 'Failed to create enquiry', 'error');
         return;
       }
+      const savedData = await res.json().catch(() => ({}));
       if (editingDraftId) {
         await authFetch(`${API_BASE}/drafts/${encodeURIComponent(editingDraftId)}`, { method: 'DELETE' }).catch(() => {});
         setEditingDraftId(null);
@@ -1158,16 +1331,182 @@ export default function MaritimeDesk() {
       setCreateEnquiryAttempted(false);
       setSelectedEmail(null);
       await loadState();
+      const nextRev = savedData.revision || (editedEnquiry ? Number(editedEnquiry.revision || 1) + 1 : 1);
+      const nextRevisedFlag = Boolean(savedData.revised_rfq_required);
       openEnquiryDetails({
         ...(editedEnquiry || {}),
         ...payload,
-        status: editedEnquiry?.status || 'Enquiry',
-        revision: editedEnquiry ? Number(editedEnquiry.revision || 1) + 1 : 1,
+        status: nextRevisedFlag ? 'Revised — Review RFQs' : editedEnquiry?.status || 'Enquiry',
+        revision: nextRev,
+        revision_note: savedData.revision_note ?? payload.revision_note ?? editedEnquiry?.revision_note ?? '',
+        revised_rfq_required: nextRevisedFlag,
         created_at: editedEnquiry?.created_at || new Date().toISOString(),
       });
-      notify(
-        editedEnquiry ? `Sales Enquiry ${enqId} updated` : `Sales Enquiry ${enqId} created & stored in database`
-      );
+      if (nextRevisedFlag) {
+        notify(
+          `Enquiry ${enqId} updated (Rev ${nextRev}). ${savedData.existing_rfqs_count || 1} existing RFQ(s) may need revised RFQs sent to suppliers.`
+        );
+      } else {
+        notify(
+          editedEnquiry ? `Sales Enquiry ${enqId} updated (Rev ${nextRev})` : `Sales Enquiry ${enqId} created & stored in database`
+        );
+      }
+    } catch {
+      notify('Backend unreachable — check FastAPI server', 'error');
+    }
+  };
+
+  const handleClearRevisedRfq = async (enquiryId) => {
+    try {
+      const res = await authFetch(`${API_BASE}/enquiries/${encodeURIComponent(enquiryId)}/clear-revised-rfq`, {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        notify(err.detail || 'Failed to update RFQ review flag', 'error');
+        return;
+      }
+      await loadState();
+      notify('Marked existing RFQs as sufficient — no revised RFQ needed.');
+    } catch {
+      notify('Backend unreachable — check FastAPI server', 'error');
+    }
+  };
+
+  const openEmailReplyModal = (em, missingItems = []) => {
+    if (!em) return;
+    if (em.id) markKeysRead([`e:${em.id}`]);
+    const cat = em.email_category || 'NEW_ENQUIRY';
+    const ext = em.extracted || extractEnquiryFromEmail(em, ports, customers);
+    const custLabel = em.sender_name || ext.customer || 'Procurement Team';
+    const vesselLabel = ext.vessel_name || 'your vessel';
+    const portLabel = ext.port || 'the delivery port';
+    let title = 'Draft Reply Email';
+    let bodyLines = [];
+    if (missingItems.length > 0 && (cat === 'NEW_ENQUIRY' || cat === 'AVAILABILITY_ENQUIRY')) {
+      title = `Send Clarification Request (Missing: ${missingItems.join(', ')})`;
+      bodyLines = [
+        `Dear ${custLabel},`,
+        ``,
+        `Thank you for your bunker enquiry regarding ${vesselLabel}.`,
+        `Before we can source firm supplier quotations, could you kindly confirm the following missing details:`,
+        ...missingItems.map((m) => `  • ${m}`),
+        ``,
+        `Once confirmed, we will revert promptly with our best offer.`,
+      ];
+    } else if (cat === 'AVAILABILITY_ENQUIRY') {
+      title = 'Reply to Availability Enquiry';
+      bodyLines = [
+        `Dear ${custLabel},`,
+        ``,
+        `Thank you for your availability check for ${vesselLabel} at ${portLabel}.`,
+        `We are checking physical supplier availability for your requested grade(s) and ETA, and will confirm shortly along with indicative pricing.`,
+      ];
+    } else if (cat === 'CREDIT_TERMS_ENQUIRY') {
+      title = 'Reply to Credit Terms Enquiry';
+      bodyLines = [
+        `Dear ${custLabel},`,
+        ``,
+        `Thank you for reaching out regarding credit facilities for your fleet.`,
+        `Our standard credit terms are up to 30 Days from BDN date (subject to KYC/financial review), settled in USD with zero additional credit charges.`,
+        `Kindly share your company registration details and last audited financials so our credit team can initiate approval.`,
+      ];
+    } else if (cat === 'DELIVERY_SCHEDULE') {
+      title = 'Reply with Delivery Schedule';
+      bodyLines = [
+        `Dear ${custLabel},`,
+        ``,
+        `Please find the bunker delivery schedule update for ${vesselLabel} at ${portLabel}:`,
+        `  • Barge Name: TBA / Confirming with physical supplier`,
+        `  • Expected Barge Arrival: On vessel ETA window`,
+        `  • Supplier Contact: Maritime Desk Operations (${userEmail})`,
+        `  • Estimated Delivery Window: ~4-6 hours alongside`,
+      ];
+    } else if (cat === 'QUALITY_COMPLAINT') {
+      title = 'Acknowledge & Respond to Quality Complaint';
+      bodyLines = [
+        `Dear ${custLabel},`,
+        ``,
+        `We acknowledge your urgent quality concern regarding ${vesselLabel} at ${portLabel}${ext.bdn_ref ? ` (${ext.bdn_ref})` : ''}.`,
+        `We have escalated this immediately to the physical supplier to retrieve the retained barge sample, Certificate of Quality (COQ), and independent laboratory testing plan.`,
+        `We will revert with the COQ and proposed next steps urgently.`,
+      ];
+    } else if (cat === 'INVOICE_BDN_ENQUIRY') {
+      title = 'Reply to Invoice & BDN Request';
+      bodyLines = [
+        `Dear ${custLabel},`,
+        ``,
+        `Thank you for your message regarding the final invoice and BDN for ${vesselLabel} at ${portLabel}.`,
+        `Our accounts team is compiling the signed Bunker Delivery Note (BDN) and final commercial invoice and will send the documents shortly.`,
+      ];
+    } else if (cat === 'CANCELLATION_REQUEST') {
+      title = 'Reply to Cancellation Request';
+      bodyLines = [
+        `Dear ${custLabel},`,
+        ``,
+        `We acknowledge your cancellation request for ${vesselLabel} at ${portLabel}.`,
+        `We are reviewing the stem status with the physical supplier to confirm cancellation feasibility and any applicable barge/cancellation charges.`,
+      ];
+    } else {
+      bodyLines = [
+        `Dear ${custLabel},`,
+        ``,
+        `Thank you for your email regarding ${vesselLabel} at ${portLabel}.`,
+        `Our bunker trading desk has reviewed your requirement and will revert with our detailed proposal shortly.`,
+      ];
+    }
+    setEmailReplyModal({
+      email: em,
+      title,
+      to_email: em.sender_email || ext.contact_email || '',
+      subject: `Re: ${em.subject || 'Bunker Enquiry'}`,
+      body: [...bodyLines, ``, `Best regards,`, `Maritime Desk Trading Team (${userEmail})`].join('\n'),
+    });
+  };
+
+  const handleSendEmailReply = async (e) => {
+    e.preventDefault();
+    if (!emailReplyModal || sendingEmailReply) return;
+    setSendingEmailReply(true);
+    try {
+      const res = await authFetch(`${API_BASE}/emails/${encodeURIComponent(emailReplyModal.email.id)}/reply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          to_email: emailReplyModal.to_email,
+          subject: emailReplyModal.subject,
+          body: emailReplyModal.body,
+          mark_processed: true,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setEmailReplyModal(null);
+        await loadState();
+        notify(data.smtp_sent ? `Reply sent via SMTP to ${data.to_email}` : `Reply recorded for ${data.to_email} (configure SMTP in Settings for live dispatch)`);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        notify(err.detail || 'Failed to send reply', 'error');
+      }
+    } finally {
+      setSendingEmailReply(false);
+    }
+  };
+
+  const handleResolveCancellation = async (enquiryId, action) => {
+    try {
+      const res = await authFetch(`${API_BASE}/enquiries/${encodeURIComponent(enquiryId)}/resolve-cancellation`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      if (res.ok) {
+        await loadState();
+        notify(action === 'approve_cancel' ? `Order ${enquiryId} cancelled.` : `Order ${enquiryId} retained active.`);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        notify(err.detail || 'Failed to update cancellation status', 'error');
+      }
     } catch {
       notify('Backend unreachable — check FastAPI server', 'error');
     }
@@ -1344,10 +1683,11 @@ export default function MaritimeDesk() {
       .map((s) => s.trim())
       .filter(Boolean);
 
-  const evaluateSupplierForEnquiry = (sup, enq, gradeLines = []) => {
+  const evaluateSupplierForEnquiry = (sup, enq, gradeLines = [], targetPort = '') => {
     const emailStr = String(sup?.email || '').trim();
     const validEmail = isValidEmailAddress(emailStr);
-    const reqPort = String(enq?.port || '').trim();
+    const reqPortRaw = String(targetPort || enq?.port || '').trim();
+    const reqPorts = splitCsvTokens(reqPortRaw);
     const reqGrades = Array.from(
       new Set(
         (gradeLines.length > 0 ? gradeLines.map((gl) => gl.product) : splitCsvTokens(enq?.fuel_grade))
@@ -1359,31 +1699,34 @@ export default function MaritimeDesk() {
     const supPortsLower = supPorts.map((p) => p.toLowerCase());
     const supGrades = splitCsvTokens(sup?.fuel_grades).map((g) => g.toUpperCase());
 
-    const portMatch = !reqPort || supPortsLower.includes(reqPort.toLowerCase());
+    const matchedPorts = reqPorts.filter((p) => supPortsLower.includes(p.toLowerCase()));
+    const portMatch = reqPorts.length === 0 || matchedPorts.length > 0;
+    const portsLabel = matchedPorts.length > 0 ? matchedPorts.join(', ') : (reqPortRaw || 'port');
     const matchedGrades = reqGrades.filter((g) => supGrades.includes(g));
     const missingGrades = reqGrades.filter((g) => !supGrades.includes(g));
 
     let matchLevel = 'FULL';
-    let reason = `Matches ${reqPort || 'port'} & all grades`;
+    let reason = `Matches ${portsLabel} & all grades`;
     if (!validEmail) {
       matchLevel = 'MISMATCH';
       reason = 'Missing or invalid email — cannot dispatch RFQ';
     } else if (!portMatch) {
       matchLevel = 'MISMATCH';
-      reason = `Wrong port (supports ${supPorts.join(', ') || 'none'}; enquiry needs ${reqPort})`;
+      reason = `Wrong port (supports ${supPorts.join(', ') || 'none'}; enquiry needs ${reqPortRaw})`;
     } else if (reqGrades.length > 0 && matchedGrades.length === 0) {
       matchLevel = 'MISMATCH';
       reason = `Grade mismatch (supplies ${supGrades.join(', ') || 'none'}; needs ${reqGrades.join(', ')})`;
     } else if (missingGrades.length > 0) {
       matchLevel = 'PARTIAL';
-      reason = `Partial grade match (${reqPort || 'port'}): supplies ${matchedGrades.join(', ')} • missing ${missingGrades.join(', ')}`;
+      reason = `Partial grade match (${portsLabel}): supplies ${matchedGrades.join(', ')} • missing ${missingGrades.join(', ')}`;
     } else {
-      reason = `Exact match: ${reqPort || 'port'} & ${matchedGrades.join(', ') || 'all grades'}`;
+      reason = `Exact match: ${portsLabel} & ${matchedGrades.join(', ') || 'all grades'}`;
     }
 
     return {
       validEmail,
       portMatch,
+      matchedPorts,
       matchedGrades,
       missingGrades,
       matchLevel,
@@ -1494,7 +1837,15 @@ export default function MaritimeDesk() {
     }
     const linkedEnq = enqOrRfq.enquiry_id ? enquiries.find((e) => e.id === enqOrRfq.enquiry_id) : null;
     if (linkedEnq && Array.isArray(linkedEnq.product_lines) && linkedEnq.product_lines.length > 0) {
-      return linkedEnq.product_lines;
+      const rfqGradeTokens = splitCsvTokens(enqOrRfq.fuel_grade).map((g) => g.toUpperCase());
+      if (rfqGradeTokens.length > 0) {
+        const filteredLinked = linkedEnq.product_lines.filter((pl) =>
+          rfqGradeTokens.includes(String(pl.product || '').trim().toUpperCase())
+        );
+        if (filteredLinked.length > 0) return filteredLinked;
+      } else {
+        return linkedEnq.product_lines;
+      }
     }
     return (enqOrRfq.fuel_grade || 'VLSFO')
       .split(',')
@@ -1509,9 +1860,28 @@ export default function MaritimeDesk() {
       }));
   };
 
-  const buildRfqDraftContent = (enq, rfqId) => {
-    const gradeLines = getRfqGradeLines(enq);
-    const subject = `RFQ [${rfqId}] - ${enq.vessel_name || 'TBN'} (${enq.imo || 'IMO TBN'}) - ${enq.port} - ${gradeLines.map((g) => g.product).join(' / ')}`;
+  const getSelectedGradeLines = (enqOrRfq, selectedGrades = rfqSelectedGrades) => {
+    const allLines = getRfqGradeLines(enqOrRfq);
+    if (!Array.isArray(selectedGrades) || selectedGrades.length === 0) return allLines;
+    const selectedUpper = new Set(
+      selectedGrades.map((g) => String(g || '').trim().toUpperCase()).filter(Boolean)
+    );
+    const filtered = allLines.filter((gl) =>
+      selectedUpper.has(String(gl.product || '').trim().toUpperCase())
+    );
+    return filtered.length > 0 ? filtered : allLines;
+  };
+
+  const buildRfqDraftContent = (enq, rfqId, targetPort = '', selectedGradesOverride = null) => {
+    const gradeLines = getSelectedGradeLines(
+      enq,
+      selectedGradesOverride !== null ? selectedGradesOverride : rfqSelectedGrades
+    );
+    const revNum = Number(enq.revision || 1);
+    const portLabel = (targetPort || splitCsvTokens(enq.port)[0] || enq.port || '').trim();
+    const hasEarlierRfq = rfqs.some((r) => r.enquiry_id === enq.id && Number(r.enquiry_revision || 1) < revNum);
+    const isRevisedRfq = revNum > 1 && (Boolean(enq.revised_rfq_required) || hasEarlierRfq);
+    const subject = `RFQ [${rfqId}] - ${isRevisedRfq ? `[REVISED Rev ${revNum}] ` : ''}${enq.vessel_name || 'TBN'} (${enq.imo || 'IMO TBN'}) - ${portLabel} - ${gradeLines.map((g) => g.product).join(' / ')}`;
     const gradeBulletLines = gradeLines.map(
       (pl) => `  • ${pl.product}${pl.spec ? ` (${pl.spec})` : ''}: ${pl.min_qty} - ${pl.max_qty} ${pl.uom || 'MT'}`
     );
@@ -1522,11 +1892,13 @@ export default function MaritimeDesk() {
     const body = [
       `Dear Bunker Supply Team,`,
       ``,
-      `Please submit your best firm bunker quotation referencing ${rfqId}:`,
+      isRevisedRfq
+        ? `Please submit your REVISED firm bunker quotation (Enquiry Rev ${revNum}) referencing ${rfqId}${enq.revision_note ? ` — Updated Requirement: ${enq.revision_note}` : ''}:`
+        : `Please submit your best firm bunker quotation referencing ${rfqId}:`,
       `- RFQ Reference: ${rfqId}`,
-      `- Enquiry Reference: ${enq.id}`,
+      `- Enquiry Reference: ${enq.id}${revNum > 1 ? ` (Rev ${revNum})` : ''}`,
       `- Vessel: ${enq.vessel_name || 'TBN'} (IMO: ${enq.imo || 'TBN'})`,
-      `- Delivery Port: ${enq.port}`,
+      `- Delivery Port: ${portLabel}`,
       `- Fuel Grades & Quantities (${gradeLines.length}):`,
       ...gradeBulletLines,
       `- Currency: ${enq.currency}`,
@@ -1537,10 +1909,10 @@ export default function MaritimeDesk() {
       `Best regards,`,
       `Maritime Desk Trading Team (${userEmail})`,
     ].join('\n');
-    return { subject, body, gradeLines };
+    return { subject, body, gradeLines, isRevisedRfq, portLabel };
   };
 
-  const handleSendRfq = async () => {
+  const handleSendRfq = async (targetPortsInput = '', selectedGradesInput = null, routeAllOverride = null) => {
     if (!selectedEnquiry || sendingRfq) return;
     const selectedSups = suppliers.filter((s) => rfqSupplierEmails.includes(s.email));
     if (selectedSups.length === 0) {
@@ -1552,47 +1924,111 @@ export default function MaritimeDesk() {
       notify(`Cannot dispatch RFQ: supplier "${invalidRecipient.name}" has an invalid or missing email address.`, 'error');
       return;
     }
+    const enqPorts = splitCsvTokens(selectedEnquiry.port);
+    const portsToDispatch = Array.isArray(targetPortsInput)
+      ? targetPortsInput.filter(Boolean)
+      : targetPortsInput
+      ? splitCsvTokens(targetPortsInput)
+      : [(enqPorts.includes(rfqTargetPort) ? rfqTargetPort : enqPorts[0]) || selectedEnquiry.port || ''];
+    const uniquePorts = Array.from(new Set(portsToDispatch.map((p) => p.trim()).filter(Boolean)));
+    if (uniquePorts.length === 0) uniquePorts.push(selectedEnquiry.port || '');
+
+    const activeGradesArg = selectedGradesInput !== null ? selectedGradesInput : rfqSelectedGrades;
+    const selectedGradeLines = getSelectedGradeLines(selectedEnquiry, activeGradesArg);
+    const effectiveFuelGradeCsv =
+      selectedGradeLines.map((g) => g.product).filter(Boolean).join(', ') || selectedEnquiry.fuel_grade || 'VLSFO';
+    const primaryGradeLine = selectedGradeLines[0] || {};
+    const routeToAllSelected =
+      routeAllOverride !== null ? Boolean(routeAllOverride) : rfqRouteAllSuppliersAllPorts;
+
     setSendingRfq(true);
     try {
-      const rfqId = `RFQ-2026-${Math.floor(1000 + Math.random() * 9000)}`;
-      const { subject, body } = buildRfqDraftContent(selectedEnquiry, rfqId);
+      const sentPortLabels = [];
+      const dupPortLabels = [];
+      const skippedPortLabels = [];
+      const failedMsgs = [];
+      let lastRfqId = null;
+      let anySmtpSent = false;
+      let anySmtpError = '';
+      let lastRecipients = [];
 
-      const res = await authFetch(`${API_BASE}/rfqs/send`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          rfq_id: rfqId,
-          enquiry_id: selectedEnquiry.id,
-          vessel_name: selectedEnquiry.vessel_name || 'TBN',
-          imo: selectedEnquiry.imo || '',
-          port: selectedEnquiry.port,
-          fuel_grade: selectedEnquiry.fuel_grade,
-          min_qty: selectedEnquiry.min_qty,
-          max_qty: selectedEnquiry.max_qty,
-          uom: selectedEnquiry.uom || 'MT',
-          suppliers: selectedSups.map((s) => ({ name: s.name, email: s.email })),
-          subject,
-          body,
-        }),
-      });
+      for (let idx = 0; idx < uniquePorts.length; idx++) {
+        const dispatchPort = uniquePorts[idx];
+        let portSups = selectedSups;
+        if (uniquePorts.length > 1 && !routeToAllSelected) {
+          portSups = selectedSups.filter((sup) => {
+            const sp = splitCsvTokens(sup.ports).map((p) => p.toLowerCase());
+            return sp.length === 0 || sp.includes(dispatchPort.toLowerCase());
+          });
+          if (portSups.length === 0) {
+            skippedPortLabels.push(dispatchPort);
+            continue;
+          }
+        }
+        const rfqId = `RFQ-2026-${Math.floor(1000 + Math.random() * 9000)}`;
+        const { subject, body } = buildRfqDraftContent(selectedEnquiry, rfqId, dispatchPort, activeGradesArg);
 
-      if (res.ok) {
-        const data = await res.json();
-        await loadState();
-        setSelectedRfqId(data.rfq_id || rfqId);
-        navigateTab('rfqs');
-        if (data.duplicate_prevented) {
-          notify(`Already sent to selected supplier(s) under ${data.rfq_id} — no duplicate mail sent.`);
-        } else if (data.smtp_sent) {
-          notify(`Sent 1 multi-grade RFQ (${rfqId}) per supplier to: ${data.recipients.join(', ')}`);
-        } else if (data.smtp_error) {
-          notify(`RFQ ${rfqId} saved, but Gmail SMTP failed: ${data.smtp_error}`, 'error');
+        const res = await authFetch(`${API_BASE}/rfqs/send`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rfq_id: rfqId,
+            enquiry_id: selectedEnquiry.id,
+            vessel_name: selectedEnquiry.vessel_name || 'TBN',
+            imo: selectedEnquiry.imo || '',
+            port: dispatchPort,
+            fuel_grade: effectiveFuelGradeCsv,
+            min_qty: primaryGradeLine.min_qty ?? selectedEnquiry.min_qty,
+            max_qty: primaryGradeLine.max_qty ?? selectedEnquiry.max_qty,
+            uom: primaryGradeLine.uom || selectedEnquiry.uom || 'MT',
+            suppliers: portSups.map((s) => ({ name: s.name, email: s.email })),
+            subject,
+            body,
+          }),
+        });
+
+        if (res.ok) {
+          const data = await res.json();
+          lastRfqId = data.rfq_id || rfqId;
+          if (data.duplicate_prevented) {
+            dupPortLabels.push(dispatchPort);
+          } else {
+            sentPortLabels.push(`${dispatchPort} (${lastRfqId})`);
+            if (data.smtp_sent) anySmtpSent = true;
+            if (data.smtp_error) anySmtpError = data.smtp_error;
+            lastRecipients = data.recipients || [];
+          }
         } else {
-          notify(`RFQ ${rfqId} saved! Configure email credentials in Settings for SMTP dispatch.`, 'error');
+          const err = await res.json().catch(() => ({}));
+          failedMsgs.push(`${dispatchPort}: ${err.detail || 'Failed'}`);
+        }
+      }
+
+      await loadState();
+      if (lastRfqId) {
+        setSelectedRfqId(lastRfqId);
+        navigateTab('rfqs');
+      }
+
+      if (failedMsgs.length > 0 && sentPortLabels.length === 0) {
+        notify(failedMsgs.join(' • '), 'error');
+      } else if (uniquePorts.length === 1) {
+        const singlePort = uniquePorts[0];
+        if (dupPortLabels.length > 0) {
+          notify(`Already sent to selected supplier(s) for ${singlePort} under ${lastRfqId} — no duplicate mail sent.`);
+        } else if (anySmtpSent) {
+          notify(`Sent RFQ (${lastRfqId} • ${singlePort}) to: ${lastRecipients.join(', ')}`);
+        } else if (anySmtpError) {
+          notify(`RFQ ${lastRfqId} saved, but Gmail SMTP failed: ${anySmtpError}`, 'error');
+        } else {
+          notify(`RFQ ${lastRfqId} saved! Configure email credentials in Settings for SMTP dispatch.`, 'error');
         }
       } else {
-        const err = await res.json().catch(() => ({}));
-        notify(err.detail || 'Failed to send RFQ', 'error');
+        const parts = [];
+        if (sentPortLabels.length > 0) parts.push(`Dispatched ${sentPortLabels.length} per-port RFQ(s): ${sentPortLabels.join(', ')}`);
+        if (dupPortLabels.length > 0) parts.push(`Already sent: ${dupPortLabels.join(', ')}`);
+        if (skippedPortLabels.length > 0) parts.push(`Skipped (no selected supplier): ${skippedPortLabels.join(', ')}`);
+        notify(parts.join(' • ') || 'No RFQs sent', sentPortLabels.length > 0 ? 'success' : 'error');
       }
     } catch {
       notify('Backend unreachable — check FastAPI server', 'error');
@@ -1652,6 +2088,24 @@ export default function MaritimeDesk() {
     const contactL = (enq.contact_email || '').trim().toLowerCase();
     const vesselL = (enq.vessel_name || '').trim().toLowerCase();
     const hasSpecificVessel = vesselL && vesselL !== 'tbn';
+    const linkedUpdates = emailArchive.filter(
+      (em) =>
+        em.linked_enquiry_id &&
+        em.linked_enquiry_id === enq.id &&
+        em.id !== enq.source_email_id &&
+        em.status !== 'CUSTOMER_CONFIRMATION'
+    );
+    linkedUpdates.forEach((em) => {
+      rawItems.push({
+        direction: 'RECEIVED',
+        label: em.status === 'CUSTOMER_REVISION_REQUEST' ? 'Customer Revision Request' : 'Customer Update / Revision Email',
+        from: `${em.sender_name || enq.customer_name || ''} <${em.sender_email || ''}>`,
+        to: activeMailbox || userEmail,
+        timestamp: em.received_at,
+        subject: em.subject || `Update for ${enq.id}`,
+        body: em.body || '',
+      });
+    });
     const enqIdU = (enq.id || '').toUpperCase();
     return (
       emailArchive.find((em) => {
@@ -1704,6 +2158,24 @@ export default function MaritimeDesk() {
           body: of.confirmation_reply,
         });
       }
+    });
+    const linkedUpdates = emailArchive.filter(
+      (em) =>
+        em.linked_enquiry_id &&
+        em.linked_enquiry_id === enq.id &&
+        em.id !== enq.source_email_id &&
+        em.status !== 'CUSTOMER_CONFIRMATION'
+    );
+    linkedUpdates.forEach((em) => {
+      rawItems.push({
+        direction: 'RECEIVED',
+        label: em.status === 'CUSTOMER_REVISION_REQUEST' ? 'Customer Revision Request' : 'Customer Update / Revision Email',
+        from: `${em.sender_name || enq.customer_name || ''} <${em.sender_email || ''}>`,
+        to: activeMailbox || userEmail,
+        timestamp: em.received_at,
+        subject: em.subject || `Update for ${enq.id}`,
+        body: em.body || '',
+      });
     });
     const enqIdU = (enq.id || '').toUpperCase();
     const vesselL = (enq.vessel_name || '').trim().toLowerCase();
@@ -1846,12 +2318,23 @@ export default function MaritimeDesk() {
       groupedMap.get(emL).quotes.push(aq);
     });
     const drafts = Array.from(groupedMap.values()).map((grp) => {
+      const multiPortEnq = splitCsvTokens(enq.port).length > 1;
       const gradeNames = Array.from(new Set(grp.quotes.map((q) => normalizeQuoteGrade(q))));
+      const portNames = Array.from(
+        new Set(
+          grp.quotes
+            .map((q) => (rfqs.find((r) => r.id === q.rfq_id)?.port || enq.port || '').trim())
+            .filter(Boolean)
+        )
+      );
+      const portsDisplay = portNames.join(', ') || enq.port;
       const gradeLines = grp.quotes.map((q) => {
         const g = normalizeQuoteGrade(q);
+        const qPort = (rfqs.find((r) => r.id === q.rfq_id)?.port || enq.port || '').trim();
         const qtyVal = q.offered_qty_mt || enq.min_qty || '';
         const qtyTxt = qtyVal ? `${qtyVal} ${enq.uom || 'MT'}` : `${enq.uom || 'MT'}`;
-        return `  • ${g} (${qtyTxt}): ${q.currency || 'USD'} ${Number(q.quoted_price_mt || 0).toFixed(2)} / ${enq.uom || 'MT'}`;
+        const portTag = multiPortEnq && qPort ? `[${qPort}] ` : '';
+        return `  • ${portTag}${g} (${qtyTxt}): ${q.currency || 'USD'} ${Number(q.quoted_price_mt || 0).toFixed(2)} / ${enq.uom || 'MT'}`;
       });
       const firstQ = grp.quotes[0];
       return {
@@ -1859,13 +2342,13 @@ export default function MaritimeDesk() {
         supplier_email: grp.supplier_email,
         rfq_id: grp.rfq_id,
         fuel_grades: gradeNames.join(', '),
-        subject: `Re: RFQ [${grp.rfq_id}] - Order Confirmation (${gradeNames.join(', ')}) - ${enq.vessel_name || 'TBN'} (${enq.port})`,
+        subject: `Re: RFQ [${grp.rfq_id}] - Order Confirmation (${gradeNames.join(', ')}) - ${enq.vessel_name || 'TBN'} (${portsDisplay})`,
         body: [
           `Dear ${grp.supplier_name},`,
           ``,
           `Please treat this email as our firm order confirmation referencing ${grp.rfq_id} (${enq.id}):`,
           `- Vessel: ${enq.vessel_name || 'TBN'}${enq.imo ? ` (IMO: ${enq.imo})` : ''}`,
-          `- Port: ${enq.port}`,
+          `- Port: ${portsDisplay}`,
           `- Awarded Grade(s) & Agreed Cost (${gradeLines.length}):`,
           ...gradeLines,
           `- Validity / Terms: ${firstQ?.validity || 'As quoted'} | ${firstQ?.terms || 'As quoted'}`,
@@ -1926,32 +2409,76 @@ export default function MaritimeDesk() {
     return 0;
   };
 
-  const getMarketBenchmark = (portName, fuelGradeStr) => {
-    if (!portName || marketPrices.length === 0) return null;
+  const getMarketBenchmark = (portName, fuelGradeStr, pricesOverride = null) => {
+    const list = pricesOverride || marketPrices;
+    if (!portName || list.length === 0) return null;
     const primaryGrade = (fuelGradeStr || 'VLSFO').split(',')[0].trim().toUpperCase();
-    const portL = portName.trim().toLowerCase();
-    return (
-      marketPrices.find((m) => m.port.toLowerCase() === portL && m.fuel_grade.toUpperCase() === primaryGrade) ||
-      marketPrices.find((m) => m.port.toLowerCase() === portL) ||
-      null
-    );
+    const portTokens = splitCsvTokens(portName).map((p) => p.toLowerCase());
+    for (const portL of portTokens) {
+      const exact = list.find((m) => m.port.toLowerCase() === portL && m.fuel_grade.toUpperCase() === primaryGrade);
+      if (exact) return exact;
+    }
+    const gradeAlias = primaryGrade === 'LSMGO' ? 'MGO' : primaryGrade === 'MGO' ? 'LSMGO' : '';
+    if (gradeAlias) {
+      for (const portL of portTokens) {
+        const aliasMatch = list.find((m) => m.port.toLowerCase() === portL && m.fuel_grade.toUpperCase() === gradeAlias);
+        if (aliasMatch) return aliasMatch;
+      }
+    }
+    return null;
   };
 
-  const handleSaveMarketPrice = async (portName, fuelGradeStr, newPrice) => {
+  const handleSyncLiveMarketPrices = async ({ silent = false, targetPort = '', targetGrade = '' } = {}) => {
+    if (syncingMarketPrices) return;
+    setSyncingMarketPrices(true);
+    try {
+      const res = await authFetch(`${API_BASE}/market-prices/sync-live`, { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (!silent) notify(data.detail || 'Could not fetch live market prices', 'error');
+        return;
+      }
+      if (Array.isArray(data.prices)) {
+        setMarketPrices(data.prices);
+        const portToMatch = targetPort || offerModal?.enquiry?.port || '';
+        const gradeToMatch = targetGrade || offerModal?.enquiry?.fuel_grade || '';
+        if (portToMatch) {
+          const freshMkt = getMarketBenchmark(portToMatch, gradeToMatch, data.prices);
+          if (freshMkt) setMarketEditVal(String(freshMkt.market_price_mt));
+        }
+      } else {
+        await loadState();
+      }
+      if (!silent) {
+        notify(`Live market prices synced (${data.updated_count || 0} benchmarks • ${data.source || 'Live'})`);
+      }
+    } catch {
+      if (!silent) notify('Network error while syncing live market prices', 'error');
+    } finally {
+      setSyncingMarketPrices(false);
+    }
+  };
+
+  const handleSaveMarketPrice = async (portName, fuelGradeStr, newPrice, silent = false) => {
+    const numPrice = Number(newPrice);
+    if (!Number.isFinite(numPrice) || numPrice <= 0) {
+      if (!silent) notify('Enter a valid positive Market Price / MT before saving.', 'error');
+      return;
+    }
     const primaryGrade = (fuelGradeStr || 'VLSFO').split(',')[0].trim().toUpperCase();
     const res = await authFetch(`${API_BASE}/market-prices`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        port: portName,
+        port: splitCsvTokens(portName)[0] || portName,
         fuel_grade: primaryGrade,
-        market_price_mt: Number(newPrice || 0),
+        market_price_mt: numPrice,
         currency: 'USD',
       }),
     });
     if (res.ok) {
       await loadState();
-      notify(`Market benchmark updated for ${portName} ${primaryGrade}: USD ${newPrice}/MT`);
+      if (!silent) notify(`Market benchmark updated for ${splitCsvTokens(portName)[0] || portName} ${primaryGrade}: USD ${numPrice}/MT`);
     }
   };
 
@@ -1972,21 +2499,34 @@ export default function MaritimeDesk() {
       await loadState();
       const linkedRfq = rfqs.find((r) => r.id === quoteObj.rfq_id);
       const linkedEnq = linkedRfq ? enquiries.find((e) => e.id === linkedRfq.enquiry_id) : null;
+      const requestedPorts = linkedEnq ? splitCsvTokens(linkedEnq.port) : [];
       const requestedGrades = linkedEnq
         ? (linkedEnq.fuel_grade || '').split(',').map((g) => g.trim().toUpperCase()).filter(Boolean)
         : [];
-      const acceptedGradeSet = new Set(
+      const acceptedPairSet = new Set(
         quotes
           .filter((q) => {
             const r = rfqs.find((item) => item.id === q.rfq_id);
             return linkedEnq && r?.enquiry_id === linkedEnq.id && q.status === 'ACCEPTED';
           })
-          .map((q) => normalizeQuoteGrade(q))
+          .map((q) => {
+            const r = rfqs.find((item) => item.id === q.rfq_id);
+            return `${(r?.port || linkedEnq?.port || '').trim().toLowerCase()}__${normalizeQuoteGrade(q)}`;
+          })
       );
-      acceptedGradeSet.add((data.fuel_grade || normalizeQuoteGrade(quoteObj)).toUpperCase());
-      const allGradesAccepted = requestedGrades.length <= 1 || requestedGrades.every((g) => acceptedGradeSet.has(g));
+      const curPortL = (linkedRfq?.port || linkedEnq?.port || '').trim().toLowerCase();
+      const curGradeU = (data.fuel_grade || normalizeQuoteGrade(quoteObj)).toUpperCase();
+      acceptedPairSet.add(`${curPortL}__${curGradeU}`);
+      const allPortsGradesAccepted =
+        requestedPorts.length <= 1
+          ? requestedGrades.length <= 1 || requestedGrades.every((g) => acceptedPairSet.has(`${curPortL}__${g}`))
+          : requestedPorts.every((p) =>
+              (requestedGrades.length > 0 ? requestedGrades : [curGradeU]).every((g) =>
+                acceptedPairSet.has(`${p.trim().toLowerCase()}__${g}`)
+              )
+            );
 
-      if (linkedEnq && allGradesAccepted && !linkedEnq.offer_sent_at && !linkedEnq.confirmed_at) {
+      if (linkedEnq && allPortsGradesAccepted && !linkedEnq.offer_sent_at && !linkedEnq.confirmed_at) {
         notify(`Quote accepted for ${data.fuel_grade || normalizeQuoteGrade(quoteObj)} (${data.currency || linkedEnq.currency} ${data.cost_price_mt}/MT). Ready to send offer to customer.`);
         openCustomerOfferModal({
           ...linkedEnq,
@@ -2002,9 +2542,11 @@ export default function MaritimeDesk() {
 
   const buildOfferEmailBody = (enq, offerPrice, validityStr, termsStr, acceptedList = [], gradeSellingMap = {}) => {
     const cur = enq.currency || 'USD';
-    const gradeLines = acceptedList.length > 1
+    const multiPortEnq = splitCsvTokens(enq.port).length > 1;
+    const gradeLines = acceptedList.length > 1 || multiPortEnq
       ? acceptedList.map((aq) => {
           const g = normalizeQuoteGrade(aq);
+          const qPort = (rfqs.find((r) => r.id === aq.rfq_id)?.port || enq.port || '').trim();
           const lineSpec = (enq.product_lines || []).find((pl) => (pl.product || '').toUpperCase() === g);
           const qtyText = lineSpec ? `${lineSpec.min_qty} - ${lineSpec.max_qty} ${lineSpec.uom || 'MT'}` : `${enq.min_qty} - ${enq.max_qty} ${enq.uom || 'MT'}`;
           const manualVal = gradeSellingMap[aq.id];
@@ -2012,7 +2554,8 @@ export default function MaritimeDesk() {
             manualVal !== undefined && manualVal !== ''
               ? Number(manualVal)
               : Number(aq.selling_price_mt ?? convertCurrency(aq.quoted_price_mt, aq.currency, cur));
-          return `  • ${g} (${qtyText}): ${cur} ${sp.toFixed(2)} / ${enq.uom || 'MT'}`;
+          const portPrefix = multiPortEnq && qPort ? `[${qPort}] ` : '';
+          return `  • ${portPrefix}${g} (${qtyText}): ${cur} ${sp.toFixed(2)} / ${enq.uom || 'MT'}`;
         })
       : [];
     return [
@@ -2187,18 +2730,34 @@ export default function MaritimeDesk() {
   const handleManualIntake = async (e) => {
     e.preventDefault();
     try {
+      let attachmentPdfBase64;
+      if (intakePdfFile) {
+        const bytes = new Uint8Array(await intakePdfFile.arrayBuffer());
+        let binary = '';
+        const chunkSize = 0x8000;
+        for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+        }
+        attachmentPdfBase64 = window.btoa(binary);
+      }
       const res = await authFetch(`${API_BASE}/emails/intake`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(intakeForm),
+        body: JSON.stringify({
+          ...intakeForm,
+          attachment_pdf_name: intakePdfFile?.name || null,
+          attachment_pdf_base64: attachmentPdfBase64 || null,
+        }),
       });
       if (!res.ok) {
-        notify('Failed to process incoming email', 'error');
+        const err = await res.json().catch(() => ({}));
+        notify(err.detail || 'Failed to process incoming email', 'error');
         return;
       }
       const data = await res.json();
       setShowIntakeModal(false);
       setIntakeForm({ sender_name: '', sender_email: '', subject: '', body: '' });
+      setIntakePdfFile(null);
       await loadState();
       if (data.route === 'supplier_quote') {
         notify('Supplier quote reply matched & added to RFQ');
@@ -2233,7 +2792,7 @@ export default function MaritimeDesk() {
       groupsMap.get(g).push(q);
     });
     return Array.from(groupsMap.entries()).map(([grade, gQuotes]) => {
-      const validQuotes = gQuotes.filter((q) => Number(q.quoted_price_mt) > 0 && q.is_latest !== false);
+      const validQuotes = gQuotes.filter((q) => Number(q.quoted_price_mt) > 0 && q.is_latest !== false && q.status !== 'Withdrawn');
       return {
         grade,
         quotes: gQuotes,
@@ -2243,6 +2802,69 @@ export default function MaritimeDesk() {
         acceptedQuote: gQuotes.find((q) => q.status === 'ACCEPTED') || null,
       };
     });
+  };
+
+  const getRequestedGradeCoverage = (targetEnqOrRfq, quotesList = []) => {
+    const gradeLines = getRfqGradeLines(targetEnqOrRfq);
+    const byGrade = new Map(groupQuotesByGrade(quotesList).map((grp) => [grp.grade, grp]));
+    const requestedMap = new Map();
+    gradeLines.forEach((ln) => {
+      const g = (ln.product || '').trim().toUpperCase();
+      if (g && !requestedMap.has(g)) requestedMap.set(g, ln);
+    });
+    const groupsByRequestedGrade = Array.from(requestedMap.entries()).map(([grade, line]) => {
+      const existing = byGrade.get(grade);
+      return existing
+        ? { ...existing, line, isPending: existing.validQuotes.length === 0 }
+        : {
+            grade,
+            line,
+            quotes: [],
+            validQuotes: [],
+            lowestQuote: null,
+            highestQuote: null,
+            acceptedQuote: null,
+            isPending: true,
+          };
+    });
+    // Include any extra quoted grade not in requestedMap
+    byGrade.forEach((grp, grade) => {
+      if (!requestedMap.has(grade)) {
+        groupsByRequestedGrade.push({ ...grp, line: null, isPending: grp.validQuotes.length === 0 });
+      }
+    });
+    const quotedGrades = groupsByRequestedGrade.filter((g) => requestedMap.has(g.grade) && !g.isPending).map((g) => g.grade);
+    const pendingGrades = groupsByRequestedGrade.filter((g) => requestedMap.has(g.grade) && g.isPending).map((g) => g.grade);
+    return {
+      requestedGrades: Array.from(requestedMap.keys()),
+      groupsByRequestedGrade,
+      quotedGrades,
+      pendingGrades,
+    };
+  };
+
+  const getSupplierPendingGradesForQuote = (q) => {
+    if (!q?.rfq_id || !q?.supplier_email) return [];
+    const rfqObj = rfqs.find((r) => r.id === q.rfq_id);
+    if (!rfqObj) return [];
+    const reqGrades = Array.isArray(rfqObj.requested_grades) && rfqObj.requested_grades.length > 0
+      ? rfqObj.requested_grades
+      : getRfqGradeLines(rfqObj).map((ln) => (ln.product || '').trim().toUpperCase()).filter(Boolean);
+    if (reqGrades.length <= 1) return [];
+    const supEmailL = q.supplier_email.trim().toLowerCase();
+    const quotedBySup = new Set(
+      quotes
+        .filter(
+          (item) =>
+            item.rfq_id === q.rfq_id &&
+            (item.supplier_email || '').trim().toLowerCase() === supEmailL &&
+            item.is_latest !== false &&
+            item.status !== 'Withdrawn' &&
+            Number(item.quoted_price_mt || 0) > 0
+        )
+        .map((item) => normalizeQuoteGrade(item))
+    );
+    return reqGrades.filter((g) => !quotedBySup.has(g));
   };
 
   const getAcceptedQuotesForEnquiry = (enquiryId) => {
@@ -2567,7 +3189,7 @@ export default function MaritimeDesk() {
     }
   };
 
-  const awaitingRfqsCount = rfqs.filter((r) => r.status === 'Awaiting Reply').length;
+  const awaitingRfqsCount = rfqs.filter((r) => r.status === 'Awaiting Reply' || r.status === 'Partially Quoted').length;
   const newEnquiriesCount = enquiries.filter(
     (e) =>
       !e.confirmed_at &&
@@ -2583,6 +3205,20 @@ export default function MaritimeDesk() {
     const linkedRfqs = rfqs.filter((r) => r.enquiry_id === enq.id);
     const linkedRfqIds = new Set(linkedRfqs.map((r) => r.id));
     const linkedQuotes = quotes.filter((q) => linkedRfqIds.has(q.rfq_id));
+    if (enq.status === 'Cancelled') {
+      return {
+        label: 'Cancelled',
+        kind: 'CANCELLED',
+        cls: 'bg-slate-200 text-slate-700 border-slate-300',
+      };
+    }
+    if (enq.cancellation_requested || enq.status === 'Cancellation Review') {
+      return {
+        label: 'Cancellation Review',
+        kind: 'CANCELLATION_REVIEW',
+        cls: 'bg-red-100 text-red-900 border-red-300',
+      };
+    }
     if (enq.confirmed_at || enq.status === 'Confirmed' || enq.status === 'Confirmed / Stem Fixed') {
       return {
         label: 'Confirmed',
@@ -2604,6 +3240,13 @@ export default function MaritimeDesk() {
         cls: 'bg-amber-100 text-amber-800 border-amber-300',
       };
     }
+    if (enq.revised_rfq_required || enq.status === 'Revised — Review RFQs') {
+      return {
+        label: 'Revised — Review RFQs',
+        kind: 'REVISED_RFQ',
+        cls: 'bg-amber-100 text-amber-900 border-amber-300',
+      };
+    }
     if (enq.offer_sent_at || enq.status === 'Offer Sent to Customer') {
       return {
         label: 'Offer Sent to Customer',
@@ -2619,6 +3262,14 @@ export default function MaritimeDesk() {
       };
     }
     if (linkedQuotes.length > 0) {
+      const cov = getRequestedGradeCoverage(enq, linkedQuotes.filter((q) => !isOutOfScopeGradeQuote(q, enq)));
+      if (cov.requestedGrades.length > 1 && cov.quotedGrades.length > 0 && cov.pendingGrades.length > 0) {
+        return {
+          label: `Partial Quotes (${cov.quotedGrades.length}/${cov.requestedGrades.length} Grades)`,
+          kind: 'QUOTES_IN',
+          cls: 'bg-amber-50 text-amber-800 border-amber-300',
+        };
+      }
       return {
         label: `Supplier Quotes (${linkedQuotes.length})`,
         kind: 'QUOTES_IN',
@@ -2875,7 +3526,10 @@ export default function MaritimeDesk() {
                     {syncing ? 'Syncing...' : 'Sync Real Mailbox'}
                   </button>
                   <button
-                    onClick={() => setShowIntakeModal(true)}
+                    onClick={() => {
+                      setIntakePdfFile(null);
+                      setShowIntakeModal(true);
+                    }}
                     className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center gap-1.5 shadow-xs"
                   >
                     <Mail className="w-3.5 h-3.5 text-slate-600" /> Paste / Intake Email
@@ -3182,7 +3836,7 @@ export default function MaritimeDesk() {
                                     {acceptedList.map((aq) => (
                                       <div key={aq.id} className="flex items-center gap-1.5 whitespace-nowrap">
                                         <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                          {acceptedList.length > 1 ? `${normalizeQuoteGrade(aq)}: ` : ''}{aq.currency} {aq.quoted_price_mt}/MT
+                                          {normalizeQuoteGrade(aq)}: {aq.currency} {aq.quoted_price_mt}/MT
                                         </span>
                                         {(aq.currency || 'USD').toUpperCase() !== (enq.currency || 'USD').toUpperCase() && (
                                           <span className="text-[10px] text-slate-500">
@@ -3203,7 +3857,7 @@ export default function MaritimeDesk() {
                                 ) : enq.cost_price_mt ? (
                                   <div className="flex items-center gap-1.5 whitespace-nowrap">
                                     <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                      {enq.currency} {enq.cost_price_mt}/MT
+                                      {(enq.fuel_grade || 'VLSFO').split(',')[0].trim()}: {enq.currency} {enq.cost_price_mt}/MT
                                     </span>
                                     <span className="text-[11px] text-slate-600">({enq.winning_supplier})</span>
                                   </div>
@@ -3330,24 +3984,8 @@ export default function MaritimeDesk() {
                 </div>
               </div>
 
-              {/* Primary Underline Tabs: Quotes received | Inquiries received */}
+              {/* Primary Underline Tabs: Inquiries received | Quotes received */}
               <div className="border-b border-slate-200 flex items-center gap-6">
-                <button
-                  type="button"
-                  onClick={() => setInboxMainTab('quotes')}
-                  className={`pb-3 text-sm font-semibold border-b-2 transition flex items-center gap-2 ${
-                    inboxMainTab === 'quotes'
-                      ? 'border-slate-900 text-slate-900'
-                      : 'border-transparent text-slate-500 hover:text-slate-800'
-                  }`}
-                >
-                  <span>Quotes received</span>
-                  {unreadReviewQuotesCount > 0 && (
-                    <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800">
-                      {unreadReviewQuotesCount}
-                    </span>
-                  )}
-                </button>
                 <button
                   type="button"
                   onClick={() => setInboxMainTab('inquiries')}
@@ -3361,6 +3999,22 @@ export default function MaritimeDesk() {
                   {unreadInquiriesCount > 0 && (
                     <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-800">
                       {unreadInquiriesCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInboxMainTab('quotes')}
+                  className={`pb-3 text-sm font-semibold border-b-2 transition flex items-center gap-2 ${
+                    inboxMainTab === 'quotes'
+                      ? 'border-slate-900 text-slate-900'
+                      : 'border-transparent text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  <span>Quotes received</span>
+                  {unreadReviewQuotesCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800">
+                      {unreadReviewQuotesCount}
                     </span>
                   )}
                 </button>
@@ -3686,51 +4340,102 @@ export default function MaritimeDesk() {
               {/* INQUIRIES RECEIVED TAB */}
               {inboxMainTab === 'inquiries' && (
                 <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm">
-                  <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h2 className="font-semibold text-slate-900">
-                        Inquiries received{unreadInquiriesCount > 0 ? ` (${unreadInquiriesCount} unread)` : filteredEmails.length > 0 ? ` (All ${filteredEmails.length} read)` : ''}
-                      </h2>
-                      <p className="text-xs text-slate-500">Filtered strictly by maritime bunker keywords • Click Review to verify missing info &amp; create enquiry</p>
+                  <div className="px-6 py-4 border-b border-slate-200 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="font-semibold text-slate-900">
+                          Inquiries received{unreadInquiriesCount > 0 ? ` (${unreadInquiriesCount} unread)` : filteredEmails.length > 0 ? ` (All ${filteredEmails.length} read)` : ''}
+                        </h2>
+                        <p className="text-xs text-slate-500">Classified by AI/keyword rules across enquiries, amendments, negotiations, confirmations, and operations</p>
+                      </div>
+                      {filteredEmails.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfirmDelete({
+                              type: 'emails_bulk',
+                              ids: filteredEmails.map((item) => item.id),
+                              label: `Dismiss / delete ${filteredEmails.length} inquiry email(s) from Inbox`,
+                            })
+                          }
+                          className="px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold flex items-center gap-1.5"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete All ({filteredEmails.length})
+                        </button>
+                      )}
                     </div>
                     {filteredEmails.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setConfirmDelete({
-                            type: 'emails_bulk',
-                            ids: filteredEmails.map((item) => item.id),
-                            label: `Dismiss / delete ${filteredEmails.length} inquiry email(s) from Inbox`,
-                          })
-                        }
-                        className="px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold flex items-center gap-1.5"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        Delete All ({filteredEmails.length})
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {[
+                          ['ALL', 'All'],
+                          ['URGENT', '🔥 Urgent'],
+                          ['ENQUIRY', 'Enquiries & Availability'],
+                          ['AMEND_NEG', 'Amendments & Negotiations'],
+                          ['OPS', 'Orders, Schedule & Quality/BDN'],
+                        ].map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => setInboxCategoryFilter(key)}
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition ${
+                              inboxCategoryFilter === key
+                                ? 'bg-slate-900 text-white border-slate-900'
+                                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
                     )}
                   </div>
-                  {filteredEmails.length === 0 ? (
-                    <div className="p-10 text-center text-sm text-slate-500">
-                      No pending customer bunker inquiries in queue.
-                    </div>
-                  ) : (
+                  {(() => {
+                    const catFilteredEmails = filteredEmails.filter((em) => {
+                      const cat = em.email_category || 'NEW_ENQUIRY';
+                      if (inboxCategoryFilter === 'URGENT') return em.priority === 'Urgent';
+                      if (inboxCategoryFilter === 'ENQUIRY') {
+                        return ['NEW_ENQUIRY', 'AVAILABILITY_ENQUIRY', 'CONTRACT_ENQUIRY', 'ALTERNATIVE_FUEL_ENQUIRY', 'CREDIT_TERMS_ENQUIRY'].includes(cat);
+                      }
+                      if (inboxCategoryFilter === 'AMEND_NEG') {
+                        return ['QUANTITY_AMENDMENT', 'ETA_AMENDMENT', 'QUOTATION_NEGOTIATION'].includes(cat);
+                      }
+                      if (inboxCategoryFilter === 'OPS') {
+                        return ['ORDER_CONFIRMATION', 'DELIVERY_SCHEDULE', 'CANCELLATION_REQUEST', 'QUALITY_COMPLAINT', 'INVOICE_BDN_ENQUIRY'].includes(cat);
+                      }
+                      return true;
+                    });
+                    if (catFilteredEmails.length === 0) {
+                      return (
+                        <div className="p-10 text-center text-sm text-slate-500">
+                          No pending customer bunker emails in this filter.
+                        </div>
+                      );
+                    }
+                    return (
                     <div className="divide-y divide-slate-200">
-                      {filteredEmails.map((em) => {
+                      {catFilteredEmails.map((em) => {
                         const fw = getEmailForwardMeta(em);
                         const ext = extractEnquiryFromEmail(em, ports, customers);
+                        const catMeta = EMAIL_CATEGORY_META[em.email_category] || EMAIL_CATEGORY_META.NEW_ENQUIRY;
+                        const isUrgent = (em.priority || '').toLowerCase() === 'urgent';
                         const missingItems = [];
                         if (!ext.customer_name) missingItems.push('Customer');
                         if (!ext.contact_email) missingItems.push('Email');
                         if (!ext.vessel_name) missingItems.push('Vessel');
-                        if (!ext.imo) missingItems.push('IMO');
-                        if (!ext.port) missingItems.push('Port');
-                        if (!ext.min_qty || !ext.max_qty) missingItems.push('Qty');
+                        if (!ext.imo && !['CREDIT_TERMS_ENQUIRY', 'CONTRACT_ENQUIRY', 'INVOICE_BDN_ENQUIRY', 'DELIVERY_SCHEDULE'].includes(em.email_category)) missingItems.push('IMO');
+                        if (!ext.port && em.email_category !== 'CREDIT_TERMS_ENQUIRY') missingItems.push('Port');
+                        if ((!ext.min_qty || !ext.max_qty) && ['NEW_ENQUIRY', 'AVAILABILITY_ENQUIRY', 'QUANTITY_AMENDMENT'].includes(em.email_category || 'NEW_ENQUIRY')) missingItems.push('Qty');
                         const isEmailUnread = !readItems[`e:${em.id}`];
+                        const linkedEnq = em.linked_enquiry_id
+                          ? enquiries.find((item) => item.id === em.linked_enquiry_id)
+                          : null;
+                        const isReviseFlow = Boolean(linkedEnq && ['QUANTITY_AMENDMENT', 'ETA_AMENDMENT'].includes(em.email_category));
+                        const isNonEnquiryReplyCat = ['AVAILABILITY_ENQUIRY', 'CREDIT_TERMS_ENQUIRY', 'DELIVERY_SCHEDULE', 'QUALITY_COMPLAINT', 'INVOICE_BDN_ENQUIRY'].includes(em.email_category);
                         return (
                           <div
                             key={em.id}
-                            onDoubleClick={() => openEmailForEnquiry(em)}
+                            onDoubleClick={() => (isReviseFlow ? openEmailToReviseEnquiry(em, linkedEnq) : openEmailForEnquiry(em))}
                             className={`p-5 hover:bg-slate-50 flex items-center justify-between gap-4 cursor-pointer ${isEmailUnread ? 'bg-blue-50/20' : ''}`}
                           >
                             <div className="min-w-0 flex-1">
@@ -3746,6 +4451,19 @@ export default function MaritimeDesk() {
                                 </span>
                                 <span className={`text-sm text-slate-900 ${isEmailUnread ? 'font-bold' : 'font-semibold'}`}>{em.sender_name || em.sender_email}</span>
                                 <span className="text-xs text-slate-500">&lt;{em.sender_email}&gt;</span>
+                                <span className={`px-2 py-0.5 text-[11px] font-bold rounded border ${catMeta.cls}`}>
+                                  {catMeta.label}
+                                </span>
+                                {isUrgent && (
+                                  <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-red-600 text-white">
+                                    URGENT
+                                  </span>
+                                )}
+                                {(em.attachment_names || '').toLowerCase().includes('.pdf') && (
+                                  <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-violet-50 text-violet-700 border border-violet-200">
+                                    PDF attached · review
+                                  </span>
+                                )}
                                 {fw.isForwarded && (
                                   <span
                                     className={`px-2 py-0.5 text-[11px] font-bold rounded border ${
@@ -3757,10 +4475,17 @@ export default function MaritimeDesk() {
                                     FW {fw.byEmployee ? `• Forwarded by ${fw.forwardedBy} (Trader Desk)` : '• Forwarded'}
                                   </span>
                                 )}
-                                <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                  MATCHED
-                                </span>
-                                {missingItems.length > 0 && (
+                                {em.duplicate_of_id && (
+                                  <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-orange-100 text-orange-900 border border-orange-300">
+                                    ⚠ Duplicate of {em.duplicate_of_id}
+                                  </span>
+                                )}
+                                {linkedEnq && (
+                                  <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-amber-100 text-amber-900 border border-amber-300">
+                                    Linked: {linkedEnq.id}
+                                  </span>
+                                )}
+                                {!linkedEnq && missingItems.length > 0 && (
                                   <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-amber-50 text-amber-800 border border-amber-200">
                                     Missing: {missingItems.join(', ')}
                                   </span>
@@ -3770,7 +4495,7 @@ export default function MaritimeDesk() {
                               <div className="font-medium text-sm text-slate-800 mt-1">{em.subject}</div>
                               <div className="text-xs text-slate-500 truncate mt-1">{em.body}</div>
                             </div>
-                            <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                            <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end" onClick={(e) => e.stopPropagation()}>
                               <button
                                 type="button"
                                 onClick={() => toggleKeyRead(`e:${em.id}`)}
@@ -3779,21 +4504,48 @@ export default function MaritimeDesk() {
                               >
                                 {isEmailUnread ? 'Mark Read' : 'Mark Unread'}
                               </button>
-                              <button
-                                onClick={() => {
-                                  openEmailForEnquiry(em);
-                                  if (missingItems.length > 0) {
-                                    navigateTab('new-enquiry');
-                                  }
-                                }}
-                                className={`px-3.5 py-2 rounded-lg text-xs font-semibold ${
-                                  missingItems.length > 0
-                                    ? 'bg-amber-600 hover:bg-amber-700 text-white'
-                                    : 'bg-slate-900 hover:bg-slate-800 text-white'
-                                }`}
-                              >
-                                {missingItems.length > 0 ? 'Review' : 'Open & Extract'}
-                              </button>
+                              {(isNonEnquiryReplyCat || (!linkedEnq && missingItems.length > 0) || em.email_category === 'CANCELLATION_REQUEST') && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEmailReplyModal(em, missingItems)}
+                                  className="px-3 py-2 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold"
+                                >
+                                  {missingItems.length > 0 && !isNonEnquiryReplyCat ? 'Clarify Missing' : 'Draft Reply'}
+                                </button>
+                              )}
+                              {isReviseFlow ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openEmailToReviseEnquiry(em, linkedEnq)}
+                                  className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white"
+                                >
+                                  Review &amp; Revise {linkedEnq.id} →
+                                </button>
+                              ) : linkedEnq ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openEnquiryDetails(linkedEnq)}
+                                  className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white"
+                                >
+                                  Open {linkedEnq.id} →
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => {
+                                    openEmailForEnquiry(em);
+                                    if (missingItems.length > 0) {
+                                      navigateTab('new-enquiry');
+                                    }
+                                  }}
+                                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold ${
+                                    missingItems.length > 0
+                                      ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                                      : 'bg-slate-900 hover:bg-slate-800 text-white'
+                                  }`}
+                                >
+                                  {missingItems.length > 0 ? 'Review' : 'Open & Extract'}
+                                </button>
+                              )}
                               <button
                                 onClick={() => handleDismissEmail(em.id)}
                                 className="p-2 rounded-lg border border-slate-200 text-slate-500 hover:text-red-600 hover:bg-red-50"
@@ -3806,7 +4558,8 @@ export default function MaritimeDesk() {
                         );
                       })}
                     </div>
-                  )}
+                    );
+                  })()}
                 </div>
               )}
             </div>
@@ -3823,6 +4576,24 @@ export default function MaritimeDesk() {
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
                       <h2 className="text-lg font-bold text-slate-900">{selectedEmail.subject}</h2>
+                      {(() => {
+                        const catMeta = EMAIL_CATEGORY_META[selectedEmail.email_category] || EMAIL_CATEGORY_META.NEW_ENQUIRY;
+                        return (
+                          <span className={`px-2 py-0.5 rounded text-[11px] font-bold border ${catMeta.cls}`}>
+                            {catMeta.label}
+                          </span>
+                        );
+                      })()}
+                      {(selectedEmail.priority || '').toLowerCase() === 'urgent' && (
+                        <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-red-600 text-white">
+                          URGENT
+                        </span>
+                      )}
+                      {selectedEmail.duplicate_of_id && (
+                        <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-orange-100 text-orange-900 border border-orange-300">
+                          ⚠ Duplicate of {selectedEmail.duplicate_of_id}
+                        </span>
+                      )}
                       {(() => {
                         const fw = getEmailForwardMeta(selectedEmail);
                         if (!fw.isForwarded) return null;
@@ -3843,13 +4614,48 @@ export default function MaritimeDesk() {
                       From: {selectedEmail.sender_name} &lt;{selectedEmail.sender_email}&gt; • {formatLocalDateTime(selectedEmail.received_at)}
                     </p>
                   </div>
-                  <button
-                    onClick={() => navigateTab('new-enquiry')}
-                    className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold"
-                  >
-                    Proceed to New Sales Enquiry →
-                  </button>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {(() => {
+                      const linkedEnq = selectedEmail.linked_enquiry_id
+                        ? enquiries.find((item) => item.id === selectedEmail.linked_enquiry_id)
+                        : null;
+                      return linkedEnq ? (
+                        <button
+                          type="button"
+                          onClick={() => openEmailToReviseEnquiry(selectedEmail, linkedEnq)}
+                          className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold"
+                        >
+                          Review &amp; Revise {linkedEnq.id} →
+                        </button>
+                      ) : null;
+                    })()}
+                    <button
+                      type="button"
+                      onClick={() => openEmailReplyModal(selectedEmail, selectedEmail.extracted?.missing_fields || [])}
+                      className="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold"
+                    >
+                      Draft &amp; Send Reply
+                    </button>
+                    <button
+                      onClick={() => navigateTab('new-enquiry')}
+                      className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold"
+                    >
+                      Proceed to New Sales Enquiry →
+                    </button>
+                  </div>
                 </div>
+                {selectedEmail.extracted?.action_hint && (
+                  <div className="mt-4 p-3 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-950 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      <strong>Recommended Action:</strong> {selectedEmail.extracted.action_hint}
+                    </span>
+                    {selectedEmail.extracted.missing_fields?.length > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-semibold">
+                        Missing: {selectedEmail.extracted.missing_fields.join(', ')}
+                      </span>
+                    )}
+                  </div>
+                )}
                 <pre className="mt-4 whitespace-pre-wrap font-sans text-sm text-slate-700 bg-slate-50 p-4 rounded-xl border border-slate-200">
                   {selectedEmail.body}
                 </pre>
@@ -3865,6 +4671,9 @@ export default function MaritimeDesk() {
                   selectedEmail || (form.source_email_id ? emails.find((em) => em.id === form.source_email_id) : null);
                 const extractedFromMail = sourceEmail ? extractEnquiryFromEmail(sourceEmail, ports, customers) : null;
                 const fw = sourceEmail ? getEmailForwardMeta(sourceEmail) : null;
+                const editingSentRfqsCount = editingEnquiryId
+                  ? rfqs.filter((r) => r.enquiry_id === editingEnquiryId && r.dispatch_status !== 'FAILED').length
+                  : 0;
                 const mailChecks = [
                   {
                     key: 'customer_name',
@@ -3928,13 +4737,49 @@ export default function MaritimeDesk() {
                 const capturedList = mailChecks.filter((c) => c.filled);
 
                 return (
-                  <div
-                    className={`rounded-xl border p-5 shadow-xs space-y-3 ${
-                      missingFromMail.length > 0
-                        ? 'bg-amber-50/70 border-amber-200'
-                        : 'bg-emerald-50/70 border-emerald-200'
-                    }`}
-                  >
+                  <div className="space-y-3">
+                    {editingEnquiryId && editingSentRfqsCount > 0 && (
+                      <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="font-bold flex items-center gap-1.5">
+                            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                            Revising {editingEnquiryId} — {editingSentRfqsCount} RFQ(s) Already Sent
+                          </div>
+                          <div>
+                            Review and record the updated requirement below. If quantities or fuel grades change, previously sent RFQs will be flagged so you can send revised RFQs to suppliers.
+                          </div>
+                        </div>
+                        {sourceEmail && extractedFromMail && Array.isArray(extractedFromMail.product_lines) && extractedFromMail.product_lines.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProductRows(
+                                extractedFromMail.product_lines.map((pl, idx) => ({
+                                  id: Date.now() + idx,
+                                  product: pl.product || 'VLSFO',
+                                  spec: pl.spec || DEFAULT_GRADE_SPECS[pl.product] || 'ISO 8217:2017',
+                                  min_qty: pl.min_qty ?? '',
+                                  max_qty: pl.max_qty ?? '',
+                                  uom: pl.uom || 'MT',
+                                  remarks: pl.remarks || '',
+                                }))
+                              );
+                              notify('Applied extracted grade & quantity from customer email — review before saving.');
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-semibold shrink-0"
+                          >
+                            Apply Extracted Quantities ({extractedFromMail.product_lines.map((p) => `${p.product} ${p.min_qty || '?'}-${p.max_qty || '?'} MT`).join(', ')})
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    <div
+                      className={`rounded-xl border p-5 shadow-xs space-y-3 ${
+                        missingFromMail.length > 0
+                          ? 'bg-amber-50/70 border-amber-200'
+                          : 'bg-emerald-50/70 border-emerald-200'
+                      }`}
+                    >
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="flex items-center gap-2 flex-wrap">
                         {missingFromMail.length > 0 ? (
@@ -4025,6 +4870,7 @@ export default function MaritimeDesk() {
                         </pre>
                       </div>
                     )}
+                  </div>
                   </div>
                 );
               })()}
@@ -4183,11 +5029,15 @@ export default function MaritimeDesk() {
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Port <span className="text-red-600">*</span></label>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Port(s) <span className="text-red-600">*</span>
+                      <span className="ml-1 text-[10px] font-normal text-slate-500">(comma-separated for multi-port)</span>
+                    </label>
                     <input
                       list="port-list"
                       value={form.port}
                       onChange={(e) => setForm({ ...form, port: e.target.value })}
+                      placeholder="e.g. Singapore or Singapore, Fujairah"
                       aria-invalid={createEnquiryAttempted && createEnquiryErrors.port}
                       className={`w-full border rounded-lg px-3 py-2 text-sm ${
                         createEnquiryAttempted && createEnquiryErrors.port
@@ -4203,6 +5053,58 @@ export default function MaritimeDesk() {
                         <option key={p} value={p} />
                       ))}
                     </datalist>
+                    {ports.length > 0 && (
+                      <div className="space-y-1.5 mt-2">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => setForm({ ...form, port: ports.join(', ') })}
+                            className="px-2 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-[10px] font-bold"
+                          >
+                            Select All Ports ({ports.length})
+                          </button>
+                          {form.port && (
+                            <button
+                              type="button"
+                              onClick={() => setForm({ ...form, port: '' })}
+                              className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-[10px] font-semibold"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
+                          {ports.map((pName) => {
+                            const curPorts = splitCsvTokens(form.port);
+                            const isSelected = curPorts.some((x) => x.toLowerCase() === pName.toLowerCase());
+                            return (
+                              <button
+                                key={pName}
+                                type="button"
+                                onClick={() => {
+                                  const nextPorts = isSelected
+                                    ? curPorts.filter((x) => x.toLowerCase() !== pName.toLowerCase())
+                                    : [...curPorts, pName];
+                                  setForm({ ...form, port: nextPorts.join(', ') });
+                                }}
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border transition ${
+                                  isSelected
+                                    ? 'bg-blue-600 text-white border-blue-600'
+                                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                                }`}
+                              >
+                                {isSelected ? '✓ ' : '+ '}{pName}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                    {splitCsvTokens(form.port).length > 1 && (
+                      <p className="mt-1 text-[11px] font-medium text-indigo-700">
+                        Multi-port enquiry ({splitCsvTokens(form.port).length} ports): separate per-port RFQs can be sent and compared.
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">Delivery Location</label>
@@ -4265,75 +5167,147 @@ export default function MaritimeDesk() {
                     </div>
                     <p className="text-xs text-slate-500">Grades, specification and the min/max quantity tolerance.</p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const used = new Set(productRows.map((r) => r.product));
-                      const nextGrade = ['VLSFO', 'HSFO', 'MGO', 'LSMGO', 'ULSFO'].find((g) => !used.has(g)) || 'MGO';
-                      setProductRows([
-                        ...productRows,
-                        {
-                          id: Date.now() + productRows.length,
-                          product: nextGrade,
-                          spec: DEFAULT_GRADE_SPECS[nextGrade] || 'ISO 8217:2017',
-                          min_qty: '',
-                          max_qty: '',
-                          uom: 'MT',
-                          remarks: '',
-                        },
-                      ]);
-                    }}
-                    className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium hover:bg-slate-50"
-                  >
-                    + Add Line
-                  </button>
-                </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const allOpts = getAllFuelGradeOptions(productRows.map((r) => r.product));
+                          const used = new Set(productRows.map((r) => (r.product || '').toUpperCase()));
+                          const nextGrade = allOpts.find((g) => !used.has(g.toUpperCase())) || 'MGO';
+                          setProductRows([
+                            ...productRows,
+                            {
+                              id: Date.now() + productRows.length,
+                              product: nextGrade,
+                              spec: DEFAULT_GRADE_SPECS[nextGrade] || 'ISO 8217:2017',
+                              min_qty: '',
+                              max_qty: '',
+                              uom: 'MT',
+                              remarks: '',
+                            },
+                          ]);
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium hover:bg-slate-50"
+                      >
+                        + Add Line
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProductRows([
+                            ...productRows,
+                            {
+                              id: Date.now() + productRows.length,
+                              product: '',
+                              isCustom: true,
+                              spec: '',
+                              min_qty: '',
+                              max_qty: '',
+                              uom: 'MT',
+                              remarks: '',
+                            },
+                          ]);
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-dashed border-indigo-300 bg-indigo-50/70 text-indigo-800 text-xs font-medium hover:bg-indigo-100"
+                      >
+                        + New Fuel (Optional)
+                      </button>
+                    </div>
+                  </div>
 
-                <table className="w-full text-sm text-left">
-                  <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-200">
-                    <tr>
-                      <th className="p-2">#</th>
-                      <th className="p-2">Product *</th>
-                      <th className="p-2">Specification</th>
-                      <th className="p-2">Min Qty *</th>
-                      <th className="p-2">Max Qty *</th>
-                      <th className="p-2">UOM</th>
-                      <th className="p-2">Remarks</th>
-                      <th className="p-2"></th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {productRows.map((row, idx) => (
-                      <tr key={row.id}>
-                        <td className="p-2 text-xs text-slate-500">{idx + 1}</td>
-                        <td className="p-2">
-                          <select
-                            value={row.product}
-                            onChange={(e) => {
-                              const nextProd = e.target.value;
-                              const copy = [...productRows];
-                              const prevSpec = copy[idx].spec;
-                              const isDefaultSpec = !prevSpec || prevSpec === 'ISO 8217:2017' || Object.values(DEFAULT_GRADE_SPECS).includes(prevSpec) || prevSpec === 'DMA 0.10% S';
-                              copy[idx].product = nextProd;
-                              if (isDefaultSpec && DEFAULT_GRADE_SPECS[nextProd]) {
-                                copy[idx].spec = DEFAULT_GRADE_SPECS[nextProd];
-                              }
-                              setProductRows(copy);
-                            }}
-                            aria-invalid={createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.product}
-                            className={`border rounded px-2 py-1.5 text-sm bg-white ${
-                              createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.product
-                                ? 'border-red-500 ring-2 ring-red-100'
-                                : 'border-slate-300'
-                            }`}
-                          >
-                            <option value="VLSFO">VLSFO</option>
-                            <option value="HSFO">HSFO</option>
-                            <option value="MGO">MGO</option>
-                            <option value="LSMGO">LSMGO</option>
-                            <option value="ULSFO">ULSFO</option>
-                          </select>
-                        </td>
+                  <table className="w-full text-sm text-left">
+                    <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th className="p-2">#</th>
+                        <th className="p-2">Product *</th>
+                        <th className="p-2">Specification</th>
+                        <th className="p-2">Min Qty *</th>
+                        <th className="p-2">Max Qty *</th>
+                        <th className="p-2">UOM</th>
+                        <th className="p-2">Remarks</th>
+                        <th className="p-2"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {productRows.map((row, idx) => {
+                        const gradeOptions = getAllFuelGradeOptions([row.product]);
+                        const showCustomInput = Boolean(row.isCustom) || (row.product && !gradeOptions.some((g) => g.toUpperCase() === row.product.toUpperCase()));
+                        return (
+                        <tr key={row.id}>
+                          <td className="p-2 text-xs text-slate-500">{idx + 1}</td>
+                          <td className="p-2">
+                            {showCustomInput ? (
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="text"
+                                  value={row.product}
+                                  placeholder="e.g. Methanol, B50"
+                                  onChange={(e) => {
+                                    const copy = [...productRows];
+                                    copy[idx].product = e.target.value;
+                                    copy[idx].isCustom = true;
+                                    setProductRows(copy);
+                                  }}
+                                  aria-invalid={createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.product}
+                                  className={`w-36 border rounded px-2 py-1.5 text-sm bg-white ${
+                                    createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.product
+                                      ? 'border-red-500 ring-2 ring-red-100'
+                                      : 'border-indigo-400'
+                                  }`}
+                                />
+                                <button
+                                  type="button"
+                                  title="Back to preset fuel list"
+                                  onClick={() => {
+                                    const copy = [...productRows];
+                                    copy[idx].isCustom = false;
+                                    if (!copy[idx].product?.trim()) {
+                                      copy[idx].product = 'VLSFO';
+                                      copy[idx].spec = DEFAULT_GRADE_SPECS.VLSFO;
+                                    }
+                                    setProductRows(copy);
+                                  }}
+                                  className="px-1.5 py-1 rounded border border-slate-300 text-[11px] text-slate-500 hover:bg-slate-100"
+                                >
+                                  List
+                                </button>
+                              </div>
+                            ) : (
+                              <select
+                                value={row.product}
+                                onChange={(e) => {
+                                  const nextProd = e.target.value;
+                                  const copy = [...productRows];
+                                  if (nextProd === '__CUSTOM__') {
+                                    copy[idx].isCustom = true;
+                                    copy[idx].product = '';
+                                    copy[idx].spec = '';
+                                    setProductRows(copy);
+                                    return;
+                                  }
+                                  const prevSpec = copy[idx].spec;
+                                  const isDefaultSpec = !prevSpec || prevSpec === 'ISO 8217:2017' || Object.values(DEFAULT_GRADE_SPECS).includes(prevSpec) || prevSpec === 'DMA 0.10% S';
+                                  copy[idx].isCustom = false;
+                                  copy[idx].product = nextProd;
+                                  if (isDefaultSpec && DEFAULT_GRADE_SPECS[nextProd]) {
+                                    copy[idx].spec = DEFAULT_GRADE_SPECS[nextProd];
+                                  }
+                                  setProductRows(copy);
+                                }}
+                                aria-invalid={createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.product}
+                                className={`border rounded px-2 py-1.5 text-sm bg-white ${
+                                  createEnquiryAttempted && createEnquiryErrors.productRows[idx]?.product
+                                    ? 'border-red-500 ring-2 ring-red-100'
+                                    : 'border-slate-300'
+                                }`}
+                              >
+                                {gradeOptions.map((g) => (
+                                  <option key={g} value={g}>{g}</option>
+                                ))}
+                                <option value="__CUSTOM__">+ New Fuel (Optional)...</option>
+                              </select>
+                            )}
+                          </td>
                         <td className="p-2">
                           <input
                             value={row.spec}
@@ -4408,22 +5382,36 @@ export default function MaritimeDesk() {
                           )}
                         </td>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                        );
+                      })}
+                    </tbody>
+                  </table>
               </div>
 
               {/* Remarks & Commercial Terms */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                <div className="bg-white rounded-xl border border-slate-200 p-6">
-                  <h3 className="font-semibold text-slate-900 mb-3">E. Internal Remarks</h3>
-                  <textarea
-                    rows={3}
-                    value={form.remarks}
-                    onChange={(e) => setForm({ ...form, remarks: e.target.value })}
-                    placeholder="Internal desk notes..."
-                    className="w-full border border-slate-300 rounded-lg p-3 text-sm"
-                  />
+                <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-3">
+                  <div>
+                    <h3 className="font-semibold text-slate-900 mb-2">E. Internal Remarks</h3>
+                    <textarea
+                      rows={3}
+                      value={form.remarks}
+                      onChange={(e) => setForm({ ...form, remarks: e.target.value })}
+                      placeholder="Internal desk notes..."
+                      className="w-full border border-slate-300 rounded-lg p-3 text-sm"
+                    />
+                  </div>
+                  {editingEnquiryId && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Revision Note (Reason for Update)</label>
+                      <input
+                        value={form.revision_note || ''}
+                        onChange={(e) => setForm({ ...form, revision_note: e.target.value })}
+                        placeholder="e.g. Customer increased VLSFO quantity from 500 MT to 800 MT"
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs"
+                      />
+                    </div>
+                  )}
                 </div>
                 <div className="bg-white rounded-xl border border-slate-200 p-6">
                   <h3 className="font-semibold text-slate-900 mb-3">F. Commercial Terms</h3>
@@ -4464,6 +5452,25 @@ export default function MaritimeDesk() {
                         <option>30 Days</option>
                         <option>45 Days</option>
                       </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">Priority</label>
+                      <select
+                        value={form.priority || 'Normal'}
+                        onChange={(e) => setForm({ ...form, priority: e.target.value })}
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
+                      >
+                        <option value="Normal">Normal</option>
+                        <option value="Urgent">Urgent / High Priority</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">Enquiry Type</label>
+                      <input
+                        value={form.enquiry_type || 'New Bunker Enquiry'}
+                        onChange={(e) => setForm({ ...form, enquiry_type: e.target.value })}
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                      />
                     </div>
                   </div>
                 </div>
@@ -4564,6 +5571,11 @@ export default function MaritimeDesk() {
                                   Rev {enq.revision}
                                 </span>
                               )}
+                              {(enq.priority || '').toLowerCase() === 'urgent' && (
+                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">
+                                  URGENT
+                                </span>
+                              )}
                             </td>
                             <td className="px-4 py-3.5" onClick={(e) => e.stopPropagation()}>
                               <span className={`inline-block px-2.5 py-0.5 rounded-full text-[11px] font-semibold border whitespace-nowrap ${stage.cls}`}>
@@ -4630,6 +5642,7 @@ export default function MaritimeDesk() {
                                 </div>
                               ) : enq.cost_price_mt ? (
                                 <span>
+                                  <span className="font-bold text-slate-700 mr-1">{(enq.fuel_grade || 'VLSFO').split(',')[0].trim()}:</span>
                                   {enq.currency} {enq.cost_price_mt}/MT{' '}
                                   <button
                                     type="button"
@@ -4646,7 +5659,7 @@ export default function MaritimeDesk() {
                                 <div className="space-y-1">
                                   {lowestReplyGroups.map((grp) => (
                                     <div key={grp.grade} className="text-xs text-cyan-800">
-                                      Best {lowestReplyGroups.length > 1 ? `${grp.grade}: ` : ''}{grp.lowestQuote.currency} {Number(grp.lowestQuote.quoted_price_mt).toFixed(2)}/MT{' '}
+                                      Best {grp.grade}: {grp.lowestQuote.currency} {Number(grp.lowestQuote.quoted_price_mt).toFixed(2)}/MT{' '}
                                       <button
                                         type="button"
                                         onClick={(e) => {
@@ -4763,6 +5776,16 @@ export default function MaritimeDesk() {
                           Rev {selectedEnquiry.revision}
                         </span>
                       )}
+                      {(selectedEnquiry.priority || '').toLowerCase() === 'urgent' && (
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-600 text-white">
+                          URGENT
+                        </span>
+                      )}
+                      {selectedEnquiry.enquiry_type && selectedEnquiry.enquiry_type !== 'New Bunker Enquiry' && (
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                          {selectedEnquiry.enquiry_type}
+                        </span>
+                      )}
                       {(() => {
                         const st = getEnquiryStage(selectedEnquiry);
                         return (
@@ -4794,13 +5817,14 @@ export default function MaritimeDesk() {
                     >
                       <ArrowLeft className="w-3.5 h-3.5" /> Back to Enquiries
                     </button>
-                    {!rfqs.some((rfq) => rfq.enquiry_id === selectedEnquiry.id) && (
+                    {!(selectedEnquiry.confirmed_at || selectedEnquiry.status === 'Confirmed' || selectedEnquiry.status === 'Confirmed / Stem Fixed') && (
                       <button
                         type="button"
                         onClick={startEditingSelectedEnquiry}
                         className="px-3.5 py-2 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold flex items-center gap-1.5"
                       >
-                        <FileEdit className="w-3.5 h-3.5" /> Edit Enquiry
+                        <FileEdit className="w-3.5 h-3.5" />
+                        {rfqs.some((rfq) => rfq.enquiry_id === selectedEnquiry.id) ? 'Revise Enquiry' : 'Edit Enquiry'}
                       </button>
                     )}
                     <button
@@ -4835,6 +5859,21 @@ export default function MaritimeDesk() {
                     })()}
                     <button
                       onClick={() => {
+                        const enqPorts = splitCsvTokens(selectedEnquiry.port);
+                        const curRev = Number(selectedEnquiry.revision || 1);
+                        const unsentPorts = enqPorts.filter(
+                          (p) =>
+                            !rfqs.some(
+                              (r) =>
+                                r.enquiry_id === selectedEnquiry.id &&
+                                Number(r.enquiry_revision || 1) === curRev &&
+                                (r.port || '').trim().toLowerCase() === p.trim().toLowerCase() &&
+                                r.dispatch_status !== 'FAILED'
+                            )
+                        );
+                        setRfqTargetPort((unsentPorts.length > 0 ? unsentPorts : enqPorts).join(', '));
+                        setRfqSelectedGrades([]);
+                        setRfqRouteAllSuppliersAllPorts(false);
                         setRfqSupplierEmails([]);
                         setRfqSupplierSearch('');
                         setShowAllRfqSuppliers(false);
@@ -4846,6 +5885,144 @@ export default function MaritimeDesk() {
                     </button>
                   </div>
                 </div>
+
+                {(() => {
+                  const enqPorts = splitCsvTokens(selectedEnquiry.port);
+                  if (enqPorts.length <= 1) return null;
+                  const curRev = Number(selectedEnquiry.revision || 1);
+                  return (
+                    <div className="mt-4 p-4 rounded-xl bg-indigo-50/70 border border-indigo-200 flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="text-xs font-bold uppercase text-indigo-900">
+                          Multi-Port Enquiry ({enqPorts.length} Ports) — Per-Port RFQ Status
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {enqPorts.map((pName) => {
+                            const portRfqs = rfqs.filter(
+                              (r) =>
+                                r.enquiry_id === selectedEnquiry.id &&
+                                Number(r.enquiry_revision || 1) === curRev &&
+                                (r.port || '').trim().toLowerCase() === pName.trim().toLowerCase() &&
+                                r.dispatch_status !== 'FAILED'
+                            );
+                            return (
+                              <button
+                                key={pName}
+                                type="button"
+                                onClick={() => {
+                                  setRfqTargetPort(pName);
+                                  setRfqSelectedGrades([]);
+                                  setRfqRouteAllSuppliersAllPorts(false);
+                                  setRfqSupplierEmails([]);
+                                  setRfqSupplierSearch('');
+                                  setShowAllRfqSuppliers(false);
+                                  navigateTab('prepare-rfq');
+                                }}
+                                className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition ${
+                                  portRfqs.length > 0
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+                                    : 'bg-white text-amber-900 border-amber-300 hover:bg-amber-50'
+                                }`}
+                              >
+                                {portRfqs.length > 0 ? `✓ ${pName} (${portRfqs.length} RFQ)` : `⏳ ${pName}: Prepare RFQ →`}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {(selectedEnquiry.cancellation_requested || selectedEnquiry.status === 'Cancellation Review') && (
+                  <div className="mt-4 p-4 rounded-xl bg-red-50 border border-red-300 flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-1 text-xs text-red-950">
+                      <div className="font-bold flex items-center gap-1.5">
+                        <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                        Cancellation Requested — Review Order
+                      </div>
+                      {selectedEnquiry.cancellation_note && (
+                        <div className="whitespace-pre-wrap bg-white/90 rounded p-2 border border-red-200">
+                          {selectedEnquiry.cancellation_note}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleResolveCancellation(selectedEnquiry.id, 'reject_cancel')}
+                        className="px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold"
+                      >
+                        Keep Order Active
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleResolveCancellation(selectedEnquiry.id, 'approve_cancel')}
+                        className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold"
+                      >
+                        Confirm Cancellation
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {(() => {
+                  const curRev = Number(selectedEnquiry.revision || 1);
+                  const enqRfqs = rfqs.filter((r) => r.enquiry_id === selectedEnquiry.id && r.dispatch_status !== 'FAILED');
+                  const olderRfqs = enqRfqs.filter((r) => Number(r.enquiry_revision || 1) < curRev);
+                  const showRevBanner = Boolean(selectedEnquiry.revised_rfq_required) || selectedEnquiry.status === 'Revised — Review RFQs';
+                  if (!showRevBanner) return null;
+                  const earlierEmails = Array.from(
+                    new Set(
+                      olderRfqs
+                        .flatMap((r) => (r.suppliers || []).map((s) => s.supplier_email))
+                        .filter((em) => isValidEmailAddress(em))
+                    )
+                  );
+                  return (
+                    <div className="mt-4 p-4 rounded-xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-1 text-xs text-amber-950">
+                        <div className="font-bold flex items-center gap-1.5">
+                          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                          Requirement Updated (Rev {curRev}) — Review Sent RFQs
+                        </div>
+                        <div>
+                          {selectedEnquiry.revision_note
+                            ? `Recorded change: ${selectedEnquiry.revision_note}. `
+                            : 'Enquiry requirements were updated after RFQs were sent. '}
+                          {olderRfqs.length > 0
+                            ? `${olderRfqs.length} earlier RFQ(s) (${olderRfqs.map((r) => r.id).join(', ')}) were sent for a prior revision — revised RFQs may need to be sent to suppliers.`
+                            : 'Review whether revised RFQs need to be sent to suppliers.'}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => handleClearRevisedRfq(selectedEnquiry.id)}
+                          className="px-3 py-2 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 text-xs font-semibold"
+                        >
+                          No Revised RFQ Needed
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRfqTargetPort(splitCsvTokens(selectedEnquiry.port).join(', '));
+                            setRfqSelectedGrades([]);
+                            setRfqRouteAllSuppliersAllPorts(false);
+                            setRfqSupplierEmails(earlierEmails);
+                            setRfqSupplierSearch('');
+                            setShowAllRfqSuppliers(false);
+                            navigateTab('prepare-rfq');
+                          }}
+                          className="px-3.5 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold flex items-center gap-1.5"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          Send Revised RFQs ({earlierEmails.length || 'Select Suppliers'}) →
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {selectedEnquiry.cost_price_mt && (() => {
                   const mkt = getMarketBenchmark(selectedEnquiry.port, selectedEnquiry.fuel_grade);
@@ -4964,10 +6141,27 @@ export default function MaritimeDesk() {
                             <div className="text-base font-bold text-emerald-700 mt-0.5">{selectedEnquiry.currency} {selectedEnquiry.cost_price_mt}</div>
                           </div>
                           <div className="bg-white p-3 rounded-lg border border-slate-200">
-                            <div className="text-slate-500">Market Index ({selectedEnquiry.port})</div>
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-slate-500">Market Index ({selectedEnquiry.port})</span>
+                              <button
+                                type="button"
+                                disabled={syncingMarketPrices}
+                                onClick={() => handleSyncLiveMarketPrices({ targetPort: selectedEnquiry.port, targetGrade: selectedEnquiry.fuel_grade })}
+                                title="Fetch live daily Ship & Bunker market prices"
+                                className="text-[10px] font-semibold text-indigo-700 hover:text-indigo-900 inline-flex items-center gap-1 disabled:opacity-50"
+                              >
+                                <RefreshCw className={`w-2.5 h-2.5 ${syncingMarketPrices ? 'animate-spin' : ''}`} />
+                                {syncingMarketPrices ? 'Syncing' : 'Sync Live'}
+                              </button>
+                            </div>
                             <div className="text-base font-bold text-slate-800 mt-0.5">
                               {mkt ? `${mkt.currency} ${mkt.market_price_mt}` : '—'}
                             </div>
+                            {mkt?.source && (
+                              <div className="text-[10px] text-slate-400 truncate mt-0.5" title={mkt.source}>
+                                {mkt.source}
+                              </div>
+                            )}
                           </div>
                           <div className="bg-white p-3 rounded-lg border border-blue-200">
                             <div className="text-slate-500">Margin / MT</div>
@@ -5107,6 +6301,7 @@ export default function MaritimeDesk() {
                 const requestedRefQuotes = refQuotes.filter((q) => !isOutOfScopeGradeQuote(q, selectedEnquiry));
                 const unrequestedRefQuotes = refQuotes.filter((q) => isOutOfScopeGradeQuote(q, selectedEnquiry));
                 const refGradeGroups = groupQuotesByGrade(requestedRefQuotes);
+                const refCoverage = getRequestedGradeCoverage(selectedEnquiry, requestedRefQuotes);
                 return (
                   <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -5114,6 +6309,22 @@ export default function MaritimeDesk() {
                         <h3 className="font-semibold text-slate-900">
                           Reference Quote Comparison for {selectedEnquiry.id} ({requestedRefQuotes.length} requested quote lines across {linkedRfqs.length} RFQ)
                         </h3>
+                        {refCoverage.requestedGrades.length > 1 && (
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                            {refCoverage.groupsByRequestedGrade.map((grp) => (
+                              <span
+                                key={grp.grade}
+                                className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                                  grp.isPending
+                                    ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                    : 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                                }`}
+                              >
+                                {grp.isPending ? `⏳ ${grp.grade}: Pending` : `✓ ${grp.grade}: ${grp.validQuotes.length} quote${grp.validQuotes.length === 1 ? '' : 's'}`}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                         {refGradeGroups.some((g) => g.lowestQuote) && (
                           <div className="space-y-0.5 mt-1">
                             {refGradeGroups.map((grp) => grp.lowestQuote && (
@@ -5156,17 +6367,29 @@ export default function MaritimeDesk() {
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
-                            {refGradeGroups.map((grp) => (
+                            {refCoverage.groupsByRequestedGrade.map((grp) => (
                               <React.Fragment key={grp.grade}>
-                                {refGradeGroups.length > 1 && (
+                                {refCoverage.groupsByRequestedGrade.length > 1 && (
                                   <tr className="bg-slate-100/80 border-y border-slate-200">
                                     <td colSpan={8} className="px-3.5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-700">
                                       Fuel Grade: {grp.grade} ({grp.quotes.length} {grp.quotes.length === 1 ? 'quote' : 'quotes'})
-                                      {grp.lowestQuote ? ` • Lowest: ${grp.lowestQuote.currency} ${grp.lowestQuote.quoted_price_mt}/MT` : ''}
+                                      {grp.lowestQuote ? ` • Lowest: ${grp.lowestQuote.currency} ${grp.lowestQuote.quoted_price_mt}/MT` : ' • Pending'}
                                     </td>
                                   </tr>
                                 )}
-                                {grp.quotes.map((q) => {
+                                {grp.quotes.length === 0 ? (
+                                  <tr className="bg-amber-50/40 text-amber-900">
+                                    <td className="px-3.5 py-2.5 italic" colSpan={7}>
+                                      Awaiting supplier quote for {grp.grade}
+                                      {grp.line ? ` (${formatQtyRange(grp.line.min_qty, grp.line.max_qty, grp.line.uom || 'MT')})` : ''}
+                                    </td>
+                                    <td className="px-3.5 py-2.5">
+                                      <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 font-semibold">
+                                        Pending
+                                      </span>
+                                    </td>
+                                  </tr>
+                                ) : grp.quotes.map((q) => {
                                   const isLowest = grp.lowestQuote && q.id === grp.lowestQuote.id;
                                   const isAccepted = q.status === 'ACCEPTED';
                                   const qMargin = getQuoteMargin(q);
@@ -5179,6 +6402,15 @@ export default function MaritimeDesk() {
                                       <td className="px-3.5 py-2.5">
                                         <div className="font-semibold text-slate-900 flex items-center gap-1.5 flex-wrap">
                                           {q.supplier_name}
+                                          {(() => {
+                                            const qRfqPort = (rfqs.find((r) => r.id === q.rfq_id)?.port || '').trim();
+                                            if (!qRfqPort || splitCsvTokens(selectedEnquiry.port).length <= 1) return null;
+                                            return (
+                                              <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
+                                                {qRfqPort}
+                                              </span>
+                                            );
+                                          })()}
                                           {isLowest && <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px]">LOWEST</span>}
                                           {q.qty_shortfall && (
                                             <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold">
@@ -5285,9 +6517,35 @@ export default function MaritimeDesk() {
 
           {/* PREPARE RFQ */}
           {tab === 'prepare-rfq' && selectedEnquiry && (() => {
-            const draftPreview = buildRfqDraftContent(selectedEnquiry, 'RFQ-2026-PREVIEW');
+            const enquiryPorts = splitCsvTokens(selectedEnquiry.port);
+            const selectedPortTokens = splitCsvTokens(rfqTargetPort).filter((p) =>
+              enquiryPorts.some((ep) => ep.toLowerCase() === p.toLowerCase())
+            );
+            const activeTargetPorts =
+              enquiryPorts.length > 1
+                ? (selectedPortTokens.length > 0 ? selectedPortTokens : [enquiryPorts[0]])
+                : (enquiryPorts.length === 1 ? [enquiryPorts[0]] : [selectedEnquiry.port || '']);
+            const activeTargetPortCsv = activeTargetPorts.join(', ');
+            const isAllPortsSelected = enquiryPorts.length > 1 && activeTargetPorts.length === enquiryPorts.length;
+
+            const allEnquiryGradeLines = getRfqGradeLines(selectedEnquiry);
+            const allEnquiryGradeNames = allEnquiryGradeLines.map((g) => g.product).filter(Boolean);
+            const activeGradeLines = getSelectedGradeLines(selectedEnquiry, rfqSelectedGrades);
+            const activeGradeNames = activeGradeLines.map((g) => g.product).filter(Boolean);
+            const activeGradeNamesUpper = activeGradeNames.map((g) => g.trim().toUpperCase());
+            const isAllGradesSelected =
+              allEnquiryGradeLines.length > 1 && activeGradeLines.length === allEnquiryGradeLines.length;
+
+            const draftPreview = buildRfqDraftContent(
+              selectedEnquiry,
+              'RFQ-2026-PREVIEW',
+              activeTargetPorts[0],
+              activeGradeNames
+            );
             const curRev = Number(selectedEnquiry.revision || 1);
-            const alreadySentByEmail = {};
+            const sentPortGradesByEmail = {};
+            const sentPortRfqIdByEmail = {};
+            const sentGradesOnActivePorts = new Set();
             rfqs
               .filter(
                 (r) =>
@@ -5296,27 +6554,55 @@ export default function MaritimeDesk() {
                   r.dispatch_status !== 'FAILED'
               )
               .forEach((r) => {
+                const rPortL = (r.port || '').trim().toLowerCase();
+                if (activeTargetPorts.length > 0 && !activeTargetPorts.some((ap) => ap.toLowerCase() === rPortL)) {
+                  return;
+                }
+                const rGradesU = getRfqGradeLines(r)
+                  .map((g) => String(g.product || '').trim().toUpperCase())
+                  .filter(Boolean);
+                rGradesU.forEach((g) => sentGradesOnActivePorts.add(g));
                 (r.suppliers || []).forEach((s) => {
                   const emL = (s.supplier_email || '').toLowerCase();
-                  if (emL && !alreadySentByEmail[emL]) alreadySentByEmail[emL] = r.id;
+                  if (!emL) return;
+                  if (!sentPortGradesByEmail[emL]) sentPortGradesByEmail[emL] = {};
+                  if (!sentPortGradesByEmail[emL][rPortL]) sentPortGradesByEmail[emL][rPortL] = new Set();
+                  rGradesU.forEach((g) => sentPortGradesByEmail[emL][rPortL].add(g));
+                  if (!sentPortRfqIdByEmail[emL]) sentPortRfqIdByEmail[emL] = {};
+                  sentPortRfqIdByEmail[emL][rPortL] = r.id;
                 });
               });
+            const alreadySentByEmail = {};
+            Object.entries(sentPortGradesByEmail).forEach(([emL, portMap]) => {
+              const allPortsAndGradesSent =
+                activeTargetPorts.length > 0 &&
+                activeGradeNamesUpper.length > 0 &&
+                activeTargetPorts.every((ap) => {
+                  const gSet = portMap[ap.toLowerCase()];
+                  return gSet && activeGradeNamesUpper.every((g) => gSet.has(g));
+                });
+              if (allPortsAndGradesSent) {
+                alreadySentByEmail[emL] = Object.values(sentPortRfqIdByEmail[emL] || {})[0];
+              }
+            });
             const selectableEmails = rfqSupplierEmails.filter(
               (em) => isValidEmailAddress(em) && !alreadySentByEmail[(em || '').toLowerCase()]
             );
-            const multiGradeOtherEnq =
-              draftPreview.gradeLines.length === 1
-                ? enquiries.find((e) => e.id !== selectedEnquiry.id && getRfqGradeLines(e).length > 1)
-                : null;
             const switchPreparedEnquiry = (nextEnq) => {
               if (!nextEnq) return;
+              const nextPorts = splitCsvTokens(nextEnq.port);
               setSelectedEnquiry(nextEnq);
+              setRfqTargetPort(nextPorts.join(', '));
+              setRfqSelectedGrades([]);
+              setRfqRouteAllSuppliersAllPorts(false);
+              setRfqPreviewExpanded(false);
+              setRfqPreviewPort('');
               setRfqSupplierEmails([]);
               setRfqSupplierSearch('');
               setShowAllRfqSuppliers(false);
             };
             const evaluatedSuppliers = suppliers
-              .map((sup) => ({ sup, match: evaluateSupplierForEnquiry(sup, selectedEnquiry, draftPreview.gradeLines) }))
+              .map((sup) => ({ sup, match: evaluateSupplierForEnquiry(sup, selectedEnquiry, activeGradeLines, activeTargetPortCsv) }))
               .sort((a, b) => {
                 const rank = { FULL: 0, PARTIAL: 1, MISMATCH: 2 };
                 const dRank = (rank[a.match.matchLevel] ?? 3) - (rank[b.match.matchLevel] ?? 3);
@@ -5338,25 +6624,46 @@ export default function MaritimeDesk() {
               ? searchedSuppliers
               : searchedSuppliers.filter((x) => x.match.recommended || rfqSupplierEmails.includes(x.sup.email) || Boolean(alreadySentByEmail[(x.sup.email || '').toLowerCase()]));
             const gradeCount = draftPreview.gradeLines.length;
+            const pendingEnqPorts = enquiryPorts.filter(
+              (pName) =>
+                !rfqs.some(
+                  (r) =>
+                    r.enquiry_id === selectedEnquiry.id &&
+                    Number(r.enquiry_revision || 1) === curRev &&
+                    (r.port || '').trim().toLowerCase() === pName.trim().toLowerCase() &&
+                    r.dispatch_status !== 'FAILED'
+                )
+            );
+            const pendingGradeNames = allEnquiryGradeNames.filter(
+              (gName) => !sentGradesOnActivePorts.has(gName.trim().toUpperCase())
+            );
+            const previewPortName = activeTargetPorts.includes(rfqPreviewPort) ? rfqPreviewPort : activeTargetPorts[0];
+            const activePreviewDraft = buildRfqDraftContent(selectedEnquiry, 'RFQ-2026-PREVIEW', previewPortName, activeGradeNames);
             return (
-              <div className="max-w-5xl bg-white rounded-xl border border-slate-200 p-6 space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+              <div className="max-w-5xl bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+                {/* Header */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3.5">
                   <div>
                     <button
                       type="button"
                       onClick={() => openEnquiryDetails(selectedEnquiry)}
-                      className="mb-2 inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                      className="mb-1 inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-900"
                     >
                       <ArrowLeft className="w-3.5 h-3.5" /> Back to Enquiry
                     </button>
-                    <h2 className="text-lg font-bold text-slate-900">Prepare &amp; Dispatch Real Supplier RFQ</h2>
-                    <p className="text-xs text-slate-500">
-                      For {selectedEnquiry.id} • {selectedEnquiry.vessel_name || 'TBN'} ({selectedEnquiry.port}) • One email containing{' '}
-                      {gradeCount === 1 ? `1 fuel grade (${draftPreview.gradeLines[0]?.product})` : `all ${gradeCount} fuel grades`} is sent per supplier
-                    </p>
+                    <h2 className="text-lg font-bold text-slate-900">Send Supplier RFQ</h2>
+                    <div className="flex flex-wrap items-center gap-1.5 mt-1 text-xs text-slate-600">
+                      <span className="font-semibold text-slate-800">{selectedEnquiry.id}</span>
+                      <span>&bull;</span>
+                      <span>{selectedEnquiry.vessel_name || 'TBN'}</span>
+                      <span>&bull;</span>
+                      <span>{activeTargetPorts.length} {activeTargetPorts.length === 1 ? 'Port' : 'Ports'}</span>
+                      <span>&bull;</span>
+                      <span>{gradeCount} {gradeCount === 1 ? 'Grade' : 'Grades'}</span>
+                    </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    <label className="text-[11px] font-bold uppercase text-slate-500">Enquiry:</label>
+                    <label className="text-[11px] font-bold uppercase text-slate-500">Enquiry</label>
                     <select
                       value={selectedEnquiry.id}
                       onChange={(e) => {
@@ -5369,8 +6676,7 @@ export default function MaritimeDesk() {
                         const itemGrades = getRfqGradeLines(item);
                         return (
                           <option key={item.id} value={item.id}>
-                            {item.id} — {item.vessel_name || 'TBN'} ({itemGrades.length} {itemGrades.length === 1 ? 'Grade' : 'Grades'}:{' '}
-                            {itemGrades.map((g) => g.product).join(', ')})
+                            {item.id} • {item.vessel_name || 'TBN'} ({itemGrades.map((g) => g.product).join(', ')})
                           </option>
                         );
                       })}
@@ -5378,53 +6684,267 @@ export default function MaritimeDesk() {
                   </div>
                 </div>
 
-                {gradeCount === 1 && (
-                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
-                    <span>
-                      <strong>{selectedEnquiry.id}</strong> ({selectedEnquiry.vessel_name || 'TBN'}) was saved with only <strong>1 fuel grade ({draftPreview.gradeLines[0]?.product})</strong>, so this RFQ only includes 1 grade.
-                    </span>
-                    {multiGradeOtherEnq && (
-                      <button
-                        type="button"
-                        onClick={() => switchPreparedEnquiry(multiGradeOtherEnq)}
-                        className="px-3 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-semibold shrink-0"
-                      >
-                        Switch to {multiGradeOtherEnq.id} ({multiGradeOtherEnq.vessel_name} • {getRfqGradeLines(multiGradeOtherEnq).length} Grades) →
-                      </button>
-                    )}
-                  </div>
-                )}
+                {/* Port & Grade Selectors */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {/* Ports Card */}
+                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-bold uppercase text-slate-700">
+                        1. Ports ({activeTargetPorts.length}/{enquiryPorts.length})
+                      </div>
+                      {enquiryPorts.length > 1 && (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRfqTargetPort(enquiryPorts.join(', '));
+                              setRfqSupplierEmails([]);
+                            }}
+                            className={`px-2 py-0.5 rounded text-[11px] font-semibold border transition ${
+                              isAllPortsSelected
+                                ? 'bg-slate-900 text-white border-slate-900'
+                                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                            }`}
+                          >
+                            All ({enquiryPorts.length})
+                          </button>
+                          {pendingEnqPorts.length > 0 && pendingEnqPorts.length < enquiryPorts.length && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRfqTargetPort(pendingEnqPorts.join(', '));
+                                setRfqSupplierEmails([]);
+                              }}
+                              className="px-2 py-0.5 rounded text-[11px] font-semibold border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                            >
+                              Pending ({pendingEnqPorts.length})
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRfqTargetPort(enquiryPorts[0] || '');
+                              setRfqSupplierEmails([]);
+                            }}
+                            className="px-2 py-0.5 rounded text-[11px] font-semibold border border-slate-300 bg-white text-slate-600 hover:bg-slate-100"
+                          >
+                            First Only
+                          </button>
+                        </div>
+                      )}
+                    </div>
 
-                {/* Clear Per-Grade Breakdown Box */}
-                <div className="p-4 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2.5">
-                  <div className="text-xs font-bold uppercase text-indigo-900">
-                    Fuel Grades Included in This Single RFQ ({gradeCount})
-                  </div>
-                  <div className={`grid gap-2.5 ${gradeCount === 1 ? 'grid-cols-1' : gradeCount === 2 ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1 md:grid-cols-3'}`}>
-                    {draftPreview.gradeLines.map((gl, i) => (
-                      <div key={i} className="bg-white rounded-lg p-3 border border-indigo-200 text-xs">
-                        <span className="px-2 py-0.5 rounded bg-slate-900 text-white text-[10px] font-bold">
-                          Grade {i + 1}: {gl.product}
-                        </span>
-                        {gl.spec && <div className="text-slate-500 mt-1">{gl.spec}</div>}
-                        <div className="font-bold text-slate-900 mt-1.5">
-                          Qty: {formatQtyRange(gl.min_qty, gl.max_qty, gl.uom || selectedEnquiry.uom || 'MT')}
+                    <div className="flex flex-wrap gap-2">
+                      {enquiryPorts.map((pName) => {
+                        const portSentCount = rfqs.filter(
+                          (r) =>
+                            r.enquiry_id === selectedEnquiry.id &&
+                            Number(r.enquiry_revision || 1) === curRev &&
+                            (r.port || '').trim().toLowerCase() === pName.trim().toLowerCase() &&
+                            r.dispatch_status !== 'FAILED'
+                        ).length;
+                        const isActivePort = activeTargetPorts.some((ap) => ap.toLowerCase() === pName.toLowerCase());
+                        return (
+                          <button
+                            key={pName}
+                            type="button"
+                            disabled={enquiryPorts.length <= 1}
+                            onClick={() => {
+                              if (enquiryPorts.length <= 1) return;
+                              const next = isActivePort
+                                ? activeTargetPorts.filter((ap) => ap.toLowerCase() !== pName.toLowerCase())
+                                : [...activeTargetPorts, pName];
+                              setRfqTargetPort((next.length > 0 ? next : [pName]).join(', '));
+                              setRfqSupplierEmails([]);
+                            }}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition flex items-center gap-1.5 ${
+                              isActivePort
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                            }`}
+                          >
+                            {enquiryPorts.length > 1 && <span>{isActivePort ? '☑' : '☐'}</span>}
+                            <span>{pName}</span>
+                            <span
+                              className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                                portSentCount > 0
+                                  ? 'bg-emerald-500/20 text-emerald-100'
+                                  : isActivePort
+                                  ? 'bg-white/20 text-white'
+                                  : 'bg-slate-100 text-slate-500'
+                              }`}
+                            >
+                              {portSentCount > 0 ? `${portSentCount} Sent` : 'Pending'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {activeTargetPorts.length > 1 && (
+                      <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-600">Send Mode</span>
+                        <div className="flex items-center gap-1 bg-white p-0.5 rounded-lg border border-slate-200">
+                          <button
+                            type="button"
+                            onClick={() => setRfqRouteAllSuppliersAllPorts(false)}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition ${
+                              !rfqRouteAllSuppliersAllPorts
+                                ? 'bg-blue-600 text-white'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            By Port Match
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRfqRouteAllSuppliersAllPorts(true)}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition ${
+                              rfqRouteAllSuppliersAllPorts
+                                ? 'bg-indigo-600 text-white'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            All Selected to All Ports
+                          </button>
                         </div>
                       </div>
-                    ))}
+                    )}
+                  </div>
+
+                  {/* Fuel Grades Card */}
+                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-bold uppercase text-slate-700">
+                        2. Fuel Grades ({gradeCount}/{allEnquiryGradeLines.length})
+                      </div>
+                      {allEnquiryGradeLines.length > 1 && (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setRfqSelectedGrades([])}
+                            className={`px-2 py-0.5 rounded text-[11px] font-semibold border transition ${
+                              isAllGradesSelected
+                                ? 'bg-slate-900 text-white border-slate-900'
+                                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                            }`}
+                          >
+                            All ({allEnquiryGradeLines.length})
+                          </button>
+                          {pendingGradeNames.length > 0 && pendingGradeNames.length < allEnquiryGradeLines.length && (
+                            <button
+                              type="button"
+                              onClick={() => setRfqSelectedGrades(pendingGradeNames)}
+                              className="px-2 py-0.5 rounded text-[11px] font-semibold border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                            >
+                              Pending ({pendingGradeNames.length})
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const firstG = allEnquiryGradeNames[0];
+                              if (firstG) setRfqSelectedGrades([firstG]);
+                            }}
+                            className="px-2 py-0.5 rounded text-[11px] font-semibold border border-slate-300 bg-white text-slate-600 hover:bg-slate-100"
+                          >
+                            First Only
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      {allEnquiryGradeLines.map((gl, i) => {
+                        const gUpper = String(gl.product || '').trim().toUpperCase();
+                        const isSelectedGrade = activeGradeNamesUpper.includes(gUpper);
+                        const isAlreadySentGrade = sentGradesOnActivePorts.has(gUpper);
+                        const canUncheck = !isSelectedGrade || activeGradeLines.length > 1;
+                        return (
+                          <button
+                            key={`${gl.product}-${i}`}
+                            type="button"
+                            disabled={allEnquiryGradeLines.length === 1}
+                            onClick={() => {
+                              if (allEnquiryGradeLines.length <= 1) return;
+                              if (isSelectedGrade) {
+                                if (!canUncheck) return;
+                                setRfqSelectedGrades(activeGradeNames.filter((n) => n.trim().toUpperCase() !== gUpper));
+                              } else {
+                                const next = allEnquiryGradeNames.filter(
+                                  (n) => n.trim().toUpperCase() === gUpper || activeGradeNamesUpper.includes(n.trim().toUpperCase())
+                                );
+                                setRfqSelectedGrades(next.length === allEnquiryGradeLines.length ? [] : next);
+                              }
+                            }}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition flex items-center gap-2 ${
+                              isSelectedGrade
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                            } ${allEnquiryGradeLines.length > 1 ? 'cursor-pointer' : ''}`}
+                          >
+                            {allEnquiryGradeLines.length > 1 && <span>{isSelectedGrade ? '☑' : '☐'}</span>}
+                            <span>{gl.product}</span>
+                            <span className={`text-[11px] font-medium ${isSelectedGrade ? 'text-indigo-100' : 'text-slate-500'}`}>
+                              {formatQtyRange(gl.min_qty, gl.max_qty, gl.uom || selectedEnquiry.uom || 'MT')}
+                            </span>
+                            {isAlreadySentGrade && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-[10px] font-bold">
+                                ✓ Sent
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
 
-                <div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-                    <div>
-                      <h3 className="text-xs font-bold uppercase text-slate-600">
-                        Select Suppliers to Email Directly ({matchingCount} Matching Requirements • {suppliers.length} Total)
+                {/* Clear Per-Grade Breakdown Box */}
+                {(() => {
+                  const earlierSuppliers = Array.from(
+                    new Map(
+                      rfqs
+                        .filter(
+                          (r) =>
+                            r.enquiry_id === selectedEnquiry.id &&
+                            Number(r.enquiry_revision || 1) < curRev &&
+                            r.dispatch_status !== 'FAILED'
+                        )
+                        .flatMap((r) => (r.suppliers || []).map((s) => ({ email: s.supplier_email, name: s.supplier_name })))
+                        .filter((s) => isValidEmailAddress(s.email) && !alreadySentByEmail[(s.email || '').toLowerCase()])
+                        .map((s) => [s.email.toLowerCase(), s])
+                    ).values()
+                  );
+                  if (curRev <= 1 || earlierSuppliers.length === 0) return null;
+                  return (
+                    <div className="px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                        <span>
+                          <strong>Rev {curRev}:</strong> {selectedEnquiry.revision_note || `${earlierSuppliers.length} previous supplier(s) pending update`}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setRfqSupplierEmails(earlierSuppliers.map((s) => s.email))}
+                        className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-semibold shrink-0"
+                      >
+                        Select Previous ({earlierSuppliers.length})
+                      </button>
+                    </div>
+                  );
+                })()}
+                {/* Step 3: Suppliers */}
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-xs font-bold uppercase text-slate-700">
+                        3. Suppliers ({selectableEmails.length} Selected)
                       </h3>
-                      <p className="text-[11px] text-slate-500">
-                        Matched against Port: <strong className="text-slate-700">{selectedEnquiry.port || 'Any'}</strong> &bull; Grades:{' '}
-                        <strong className="text-slate-700">{draftPreview.gradeLines.map((g) => g.product).join(', ') || selectedEnquiry.fuel_grade}</strong>
-                      </p>
+                      <span className="text-xs text-slate-500">
+                        &bull; {matchingCount} matched / {suppliers.length} total
+                      </span>
                     </div>
                     {suppliers.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -5437,7 +6957,7 @@ export default function MaritimeDesk() {
                               : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
                           }`}
                         >
-                          {showAllRfqSuppliers ? `Showing All (${suppliers.length})` : `Recommended Only (${matchingCount}/${suppliers.length})`}
+                          {showAllRfqSuppliers ? `All (${suppliers.length})` : `Matched Only (${matchingCount})`}
                         </button>
                         <button
                           type="button"
@@ -5457,7 +6977,7 @@ export default function MaritimeDesk() {
                           }}
                           className="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[11px] font-semibold"
                         >
-                          Select Matching ({matchingCount})
+                          Select Matched ({matchingCount})
                         </button>
                         <button
                           type="button"
@@ -5470,52 +6990,51 @@ export default function MaritimeDesk() {
                     )}
                   </div>
                   {suppliers.length > 0 && (
-                    <div className="relative mb-3">
+                    <div className="relative">
                       <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                       <input
                         type="search"
                         value={rfqSupplierSearch}
                         onChange={(e) => setRfqSupplierSearch(e.target.value)}
-                        placeholder="Search suppliers by name, email, grade, or port..."
+                        placeholder="Search supplier name, email, port, or grade..."
                         aria-label="Search suppliers"
-                        className="w-full border border-slate-300 rounded-lg pl-9 pr-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        className="w-full border border-slate-300 rounded-lg pl-9 pr-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                     </div>
                   )}
                   {suppliers.length === 0 ? (
-                    <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-center justify-between">
-                      <span>No suppliers registered yet. Add your real supplier email (e.g. lakshmidurga0519@gmail.com) first.</span>
+                    <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-center justify-between">
+                      <span>No suppliers added yet.</span>
                       <button onClick={() => navigateTab('suppliers')} className="px-3 py-1.5 bg-slate-900 text-white rounded-lg font-medium">
                         + Add Suppliers
                       </button>
                     </div>
                   ) : visibleSuppliers.length === 0 && searchTerm ? (
-                    <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 flex items-center justify-between gap-2">
+                    <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 flex items-center justify-between gap-2">
                       <span>No suppliers match “{rfqSupplierSearch}”.</span>
                       <button
                         type="button"
                         onClick={() => setRfqSupplierSearch('')}
-                        className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white font-semibold hover:bg-slate-100"
+                        className="px-3 py-1 rounded-lg border border-slate-300 bg-white font-semibold hover:bg-slate-100"
                       >
-                        Clear search
+                        Clear
                       </button>
                     </div>
                   ) : visibleSuppliers.length === 0 ? (
-                    <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                    <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
                       <span>
-                        No registered suppliers support both <strong>{selectedEnquiry.port}</strong> and{' '}
-                        <strong>{draftPreview.gradeLines.map((g) => g.product).join(', ')}</strong>.
+                        No suppliers matched <strong>{activeTargetPortCsv}</strong> ({activeGradeNames.join(', ')}).
                       </span>
                       <button
                         type="button"
                         onClick={() => setShowAllRfqSuppliers(true)}
                         className="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-semibold"
                       >
-                        Show All Suppliers ({suppliers.length})
+                        Show All ({suppliers.length})
                       </button>
                     </div>
                   ) : (
-                    <div className="space-y-2">
+                    <div className="space-y-1.5">
                       {visibleSuppliers.map(({ sup, match }) => {
                         const sentRfqId = alreadySentByEmail[(sup.email || '').toLowerCase()];
                         const isBlockedEmail = !match.validEmail;
@@ -5528,23 +7047,33 @@ export default function MaritimeDesk() {
                             : isBlockedEmail
                             ? 'bg-red-100 text-red-800 border-red-300'
                             : 'bg-slate-100 text-slate-600 border-slate-300';
+                        const shortBadge =
+                          match.matchLevel === 'FULL'
+                            ? '✓ Matched'
+                            : match.matchLevel === 'PARTIAL'
+                            ? `~ Missing ${match.missingGrades.join(', ')}`
+                            : !match.validEmail
+                            ? '✕ Invalid Email'
+                            : !match.portMatch
+                            ? `✕ Port: ${match.supPorts.join(', ') || 'None'}`
+                            : '✕ Grade Mismatch';
                         return (
                           <label
                             key={sup.id}
-                            className={`flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg border ${
+                            title={match.reason}
+                            className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-lg border ${
                               sentRfqId
                                 ? 'border-emerald-200 bg-emerald-50/40 cursor-not-allowed opacity-85'
                                 : isBlockedEmail
                                 ? 'border-red-200 bg-red-50/40 cursor-not-allowed opacity-75'
-                                : match.matchLevel === 'FULL'
-                                ? 'border-emerald-200 bg-emerald-50/20 hover:bg-emerald-50/40 cursor-pointer'
+                                : isChecked
+                                ? 'border-blue-500 bg-blue-50/40 cursor-pointer'
                                 : 'border-slate-200 hover:bg-slate-50 cursor-pointer'
                             }`}
                           >
-                            <div className="flex items-start gap-3">
+                            <div className="flex items-center gap-3">
                               <input
                                 type="checkbox"
-                                className="mt-1"
                                 disabled={Boolean(sentRfqId) || isBlockedEmail}
                                 checked={isChecked}
                                 onChange={(e) => {
@@ -5554,21 +7083,21 @@ export default function MaritimeDesk() {
                                 }}
                               />
                               <div>
-                                <div className="text-sm font-semibold text-slate-900">{sup.name}</div>
-                                <div className="text-xs text-slate-500">
-                                  {sup.email || 'No email'} &bull; Grades: <span className="font-medium text-slate-700">{sup.fuel_grades || '—'}</span> &bull; Ports:{' '}
-                                  <span className="font-medium text-slate-700">{sup.ports || '—'}</span>
+                                <div className="text-sm font-semibold text-slate-900">
+                                  {sup.name} <span className="text-xs font-normal text-slate-500">&lt;{sup.email || 'No email'}&gt;</span>
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  {sup.ports || '—'} &bull; {sup.fuel_grades || '—'}
                                 </div>
                               </div>
                             </div>
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${badgeCls}`}>
-                                {match.matchLevel === 'FULL' ? '✓ ' : match.matchLevel === 'PARTIAL' ? '~ ' : '✕ '}
-                                {match.reason}
+                                {shortBadge}
                               </span>
                               {sentRfqId && (
-                                <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold">
-                                  ✓ Already Emailed ({sentRfqId})
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold">
+                                  ✓ Sent ({sentRfqId})
                                 </span>
                               )}
                             </div>
@@ -5579,25 +7108,54 @@ export default function MaritimeDesk() {
                   )}
                 </div>
 
-                {/* Exact Email Preview */}
-                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
-                  <div className="font-bold uppercase text-slate-600">
-                    Exact Email Preview Sent to Each Selected Supplier (1 Email Covering {gradeCount === 1 ? '1 Grade' : `All ${gradeCount} Grades`})
+                {/* Collapsible Tabbed Email Preview */}
+                <div className="rounded-xl bg-slate-50 border border-slate-200 text-xs">
+                  <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-slate-700 truncate max-w-2xl">
+                      <span className="font-bold uppercase text-slate-500 mr-2">Subject:</span>
+                      <span className="font-medium">{activePreviewDraft.subject}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setRfqPreviewExpanded((prev) => !prev)}
+                      className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 shrink-0"
+                    >
+                      {rfqPreviewExpanded ? 'Hide Preview' : 'Preview Email'}
+                    </button>
                   </div>
-                  <div className="text-slate-800">
-                    <strong>Subject:</strong> {draftPreview.subject}
-                  </div>
-                  <pre className="p-3 rounded-lg bg-white border border-slate-200 font-mono text-[11px] text-slate-800 whitespace-pre-wrap">
-                    {draftPreview.body}
-                  </pre>
+                  {rfqPreviewExpanded && (
+                    <div className="px-3.5 pb-3.5 pt-1 border-t border-slate-200 space-y-2">
+                      {activeTargetPorts.length > 1 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {activeTargetPorts.map((pName) => (
+                            <button
+                              key={pName}
+                              type="button"
+                              onClick={() => setRfqPreviewPort(pName)}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border ${
+                                previewPortName === pName
+                                  ? 'bg-slate-900 text-white border-slate-900'
+                                  : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                              }`}
+                            >
+                              {pName}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <pre className="p-3 rounded-lg bg-white border border-slate-200 font-mono text-[11px] text-slate-800 whitespace-pre-wrap">
+                        {activePreviewDraft.body}
+                      </pre>
+                    </div>
+                  )}
                 </div>
 
-                <div className="flex justify-end gap-3 pt-4 border-t border-slate-200">
-                  <button onClick={() => openEnquiryDetails(selectedEnquiry)} className="px-4 py-2 rounded-lg border border-slate-300 text-xs font-semibold">
+                <div className="flex items-center justify-between gap-3 pt-3 border-t border-slate-200">
+                  <button onClick={() => openEnquiryDetails(selectedEnquiry)} className="px-4 py-2 rounded-lg border border-slate-300 text-xs font-semibold hover:bg-slate-50">
                     Back
                   </button>
                   <button
-                    onClick={handleSendRfq}
+                    onClick={() => handleSendRfq(activeTargetPorts, activeGradeNames, rfqRouteAllSuppliersAllPorts)}
                     disabled={sendingRfq || selectableEmails.length === 0}
                     className="px-5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-2"
                   >
@@ -5605,8 +7163,10 @@ export default function MaritimeDesk() {
                     {sendingRfq
                       ? 'Sending RFQ...'
                       : selectableEmails.length === 0
-                      ? '✓ Already Emailed to All Listed Suppliers'
-                      : `Send 1 ${gradeCount > 1 ? `Multi-Grade (${gradeCount} Grades) ` : ''}RFQ to ${selectableEmails.length} Supplier${selectableEmails.length === 1 ? '' : 's'}`}
+                      ? `Already Sent (${activeTargetPortCsv})`
+                      : activeTargetPorts.length > 1
+                      ? `Send ${activeTargetPorts.length} Port RFQs → ${selectableEmails.length} Supplier${selectableEmails.length === 1 ? '' : 's'}`
+                      : `Send RFQ (${activeTargetPorts[0]} • ${activeGradeNames.join(', ')}) → ${selectableEmails.length} Supplier${selectableEmails.length === 1 ? '' : 's'}`}
                   </button>
                 </div>
               </div>
@@ -5624,6 +7184,10 @@ export default function MaritimeDesk() {
                   {rfqs.map((r) => {
                     const rSorted = getSortedQuotesForRfq(r.id).filter((q) => Number(q.quoted_price_mt) > 0);
                     const rBest = rSorted[0];
+                    const linkedEnqForRfq = r.enquiry_id ? enquiries.find((e) => e.id === r.enquiry_id) : null;
+                    const isSupersededRfq = Boolean(
+                      linkedEnqForRfq && Number(r.enquiry_revision || 1) < Number(linkedEnqForRfq.revision || 1)
+                    );
                     return (
                       <div
                         key={r.id}
@@ -5631,11 +7195,16 @@ export default function MaritimeDesk() {
                         className={`p-4 cursor-pointer transition ${activeRfq?.id === r.id ? 'bg-blue-50/80 border-l-4 border-l-blue-600' : 'hover:bg-slate-50'}`}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="font-bold text-xs text-blue-700">{r.id}</span>
                             {Number(r.enquiry_revision || 1) > 1 && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold">
                                 Rev {r.enquiry_revision}
+                              </span>
+                            )}
+                            {isSupersededRfq && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-bold" title={`Enquiry is now at Rev ${linkedEnqForRfq.revision}`}>
+                                Outdated (Rev {r.enquiry_revision || 1})
                               </span>
                             )}
                           </div>
@@ -5645,7 +7214,11 @@ export default function MaritimeDesk() {
                                 Failed
                               </span>
                             )}
-                            <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 font-medium">{r.status}</span>
+                            <span className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
+                              r.status === 'Partially Quoted'
+                                ? 'bg-amber-100 text-amber-900 border border-amber-300 font-semibold'
+                                : 'bg-slate-100'
+                            }`}>{r.status}</span>
                             <button
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -5662,11 +7235,25 @@ export default function MaritimeDesk() {
                         <div className="text-xs text-slate-500 mt-0.5 space-y-0.5">
                           <div>{r.enquiry_id ? `${r.enquiry_id} • ` : ''}{getRfqGradeLines(r).length} Fuel Grade{getRfqGradeLines(r).length > 1 ? 's' : ''}</div>
                           <div className="flex flex-wrap gap-1 pt-0.5">
-                            {getRfqGradeLines(r).map((ln, idx) => (
-                              <span key={idx} className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-semibold">
-                                {ln.product}: {formatQtyRange(ln.min_qty, ln.max_qty, ln.uom || 'MT')}
-                              </span>
-                            ))}
+                            {getRfqGradeLines(r).map((ln, idx) => {
+                              const gU = (ln.product || '').trim().toUpperCase();
+                              const isQuotedG = Array.isArray(r.quoted_grades) && r.quoted_grades.includes(gU);
+                              const isPendingG = Array.isArray(r.pending_grades) && r.pending_grades.includes(gU) && (r.quoted_grades?.length || 0) > 0;
+                              return (
+                                <span
+                                  key={idx}
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                    isQuotedG
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : isPendingG
+                                      ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                      : 'bg-slate-100 text-slate-700 border-slate-200'
+                                  }`}
+                                >
+                                  {isQuotedG ? '✓ ' : isPendingG ? '⏳ ' : ''}{ln.product}: {formatQtyRange(ln.min_qty, ln.max_qty, ln.uom || 'MT')}
+                                </span>
+                              );
+                            })}
                           </div>
                         </div>
                         <div className="flex items-center justify-between mt-2">
@@ -5701,6 +7288,15 @@ export default function MaritimeDesk() {
                               Enq Rev {activeRfq.enquiry_revision}
                             </span>
                           )}
+                          {(() => {
+                            const linkedEnq = activeRfq.enquiry_id ? enquiries.find((e) => e.id === activeRfq.enquiry_id) : null;
+                            if (!linkedEnq || Number(activeRfq.enquiry_revision || 1) >= Number(linkedEnq.revision || 1)) return null;
+                            return (
+                              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
+                                ⚠ Outdated — Enquiry is now Rev {linkedEnq.revision}
+                              </span>
+                            );
+                          })()}
                           {activeRfq.dispatch_status === 'FAILED' && (
                             <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200" title={activeRfq.dispatch_error || ''}>
                               ⚠ SMTP Failed
@@ -5727,11 +7323,26 @@ export default function MaritimeDesk() {
                           Sent to: {(activeRfq.suppliers || []).map((s) => s.supplier_email).join(', ')} • {formatLocalDateTime(activeRfq.created_at)}
                         </p>
                         <div className="flex flex-wrap gap-1.5 mt-2">
-                          {getRfqGradeLines(activeRfq).map((ln, idx) => (
-                            <span key={idx} className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 text-[11px] font-bold">
-                              {ln.product}: {formatQtyRange(ln.min_qty, ln.max_qty, ln.uom || 'MT')}
-                            </span>
-                          ))}
+                          {getRfqGradeLines(activeRfq).map((ln, idx) => {
+                            const gU = (ln.product || '').trim().toUpperCase();
+                            const isQuotedG = Array.isArray(activeRfq.quoted_grades) && activeRfq.quoted_grades.includes(gU);
+                            const isPendingG = Array.isArray(activeRfq.pending_grades) && activeRfq.pending_grades.includes(gU);
+                            return (
+                              <span
+                                key={idx}
+                                className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${
+                                  isQuotedG
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : isPendingG && (activeRfq.quoted_grades?.length || 0) > 0
+                                    ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                    : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                }`}
+                              >
+                                {isQuotedG ? '✓ ' : isPendingG && (activeRfq.quoted_grades?.length || 0) > 0 ? '⏳ Pending: ' : ''}
+                                {ln.product}: {formatQtyRange(ln.min_qty, ln.max_qty, ln.uom || 'MT')}
+                              </span>
+                            );
+                          })}
                         </div>
                       </div>
                       <div className="flex items-center gap-2 flex-wrap">
@@ -5785,7 +7396,8 @@ export default function MaritimeDesk() {
                         if (requestedGradesSet.size === 0) return true;
                         return requestedGradesSet.has(normalizeQuoteGrade(q));
                       };
-                      const allGradeGroups = groupQuotesByGrade(allReferenceQuotes.filter(isRequestedQuote));
+                      const cov = getRequestedGradeCoverage(linkedEnq || activeRfq, allReferenceQuotes.filter(isRequestedQuote));
+                      const allGradeGroups = cov.groupsByRequestedGrade;
                       const groupsWithLowest = allGradeGroups.filter((g) => g.lowestQuote);
                       if (groupsWithLowest.length === 0) return null;
                       const totalValidReplies = allReferenceQuotes.filter((q) => isRequestedQuote(q) && Number(q.quoted_price_mt) > 0).length;
@@ -5801,7 +7413,8 @@ export default function MaritimeDesk() {
                                   Best (Lowest) Quote Suggestions — Per Grade
                                 </div>
                                 <div className="text-[11px] text-emerald-800">
-                                  {totalValidReplies} supplier {totalValidReplies === 1 ? 'price' : 'prices'} compared across {allGradeGroups.length} fuel {allGradeGroups.length === 1 ? 'grade' : 'grades'} • Tap any supplier name to read emails
+                                  {totalValidReplies} supplier {totalValidReplies === 1 ? 'price' : 'prices'} compared • {cov.quotedGrades.length} of {cov.requestedGrades.length || allGradeGroups.length} requested grade{(cov.requestedGrades.length || allGradeGroups.length) === 1 ? '' : 's'} quoted
+                                  {cov.pendingGrades.length > 0 ? ` • Pending: ${cov.pendingGrades.join(', ')}` : ' • Tap any supplier name to read emails'}
                                 </div>
                               </div>
                             </div>
@@ -5848,8 +7461,35 @@ export default function MaritimeDesk() {
                             })()}
                           </div>
 
-                          <div className={`grid gap-3 ${groupsWithLowest.length === 1 ? 'grid-cols-1' : groupsWithLowest.length === 2 ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1 md:grid-cols-3'}`}>
-                            {groupsWithLowest.map((grp) => {
+                          <div className={`grid gap-3 ${allGradeGroups.length === 1 ? 'grid-cols-1' : allGradeGroups.length === 2 ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1 md:grid-cols-3'}`}>
+                            {allGradeGroups.map((grp) => {
+                              if (!grp.lowestQuote) {
+                                return (
+                                  <div key={grp.grade} className="bg-amber-50/90 rounded-xl p-3.5 border border-amber-300 shadow-xs flex flex-col justify-between gap-2.5">
+                                    <div>
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="inline-block px-2 py-0.5 rounded bg-amber-800 text-white text-[10px] font-bold">
+                                          {grp.grade}
+                                        </span>
+                                        <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold">
+                                          Pending
+                                        </span>
+                                      </div>
+                                      <div className="text-sm font-bold text-amber-950 mt-2">
+                                        Awaiting Supplier Quote
+                                      </div>
+                                      {grp.line && (
+                                        <div className="text-xs text-amber-900 mt-0.5">
+                                          Requested Qty: {formatQtyRange(grp.line.min_qty, grp.line.max_qty, grp.line.uom || 'MT')}
+                                        </div>
+                                      )}
+                                    </div>
+                                    <div className="text-[11px] text-amber-800">
+                                      No supplier has quoted {grp.grade} yet.
+                                    </div>
+                                  </div>
+                                );
+                              }
                               const bestQ = grp.lowestQuote;
                               const spread =
                                 grp.highestQuote && Number(grp.highestQuote.quoted_price_mt) > Number(bestQ.quoted_price_mt)
@@ -5860,9 +7500,20 @@ export default function MaritimeDesk() {
                                 <div key={grp.grade} className="bg-white rounded-xl p-3.5 border border-emerald-200 shadow-xs flex flex-col justify-between gap-2.5">
                                   <div className="flex items-start justify-between gap-2">
                                     <div>
-                                      <span className="inline-block px-2 py-0.5 rounded bg-slate-900 text-white text-[10px] font-bold">
-                                        {grp.grade}
-                                      </span>
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span className="inline-block px-2 py-0.5 rounded bg-slate-900 text-white text-[10px] font-bold">
+                                          {grp.grade}
+                                        </span>
+                                        {(() => {
+                                          const bPort = (rfqs.find((r) => r.id === bestQ.rfq_id)?.port || '').trim();
+                                          if (!bPort || splitCsvTokens(linkedEnq?.port).length <= 1) return null;
+                                          return (
+                                            <span className="inline-block px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
+                                              {bPort}
+                                            </span>
+                                          );
+                                        })()}
+                                      </div>
                                       <div className="text-lg font-extrabold text-emerald-700 mt-1.5">
                                         {bestQ.currency} {Number(bestQ.quoted_price_mt).toFixed(2)}
                                         <span className="text-xs font-semibold text-slate-500 ml-1">/ MT</span>
@@ -5921,6 +7572,8 @@ export default function MaritimeDesk() {
                       const linkedEnqRfq = enquiries.find((e) => e.id === activeRfq.enquiry_id);
                       const reqSortedQuotes = sortedActiveQuotes.filter((q) => !isOutOfScopeGradeQuote(q, linkedEnqRfq || activeRfq));
                       const outOfScopeQuotes = sortedActiveQuotes.filter((q) => isOutOfScopeGradeQuote(q, linkedEnqRfq || activeRfq));
+                      const scopeRfqIdsSet = new Set(scopeRfqs.map((r) => r.id));
+                      const supersededCount = quotes.filter((q) => scopeRfqIdsSet.has(q.rfq_id) && q.is_latest === false).length;
                       return (
                         <>
                           <div>
@@ -5930,20 +7583,27 @@ export default function MaritimeDesk() {
                                   Supplier Quote Comparison{awaitingSuppliersForScope.length > 0 ? ` (${awaitingSuppliersForScope.length} awaiting)` : ''}
                                 </h4>
                                 <p className="text-[11px] text-slate-500 mt-0.5">
-                                  Compare each supplier&apos;s offered price per grade. Tap any supplier name to read the sent RFQ and their reply. After accepting, click &quot;Enter Selling Price &amp; Send Offer&quot; to set your customer price manually.
+                                  Compare each supplier&apos;s latest offer per grade. Click a supplier name to view the email thread, accept the winning quote, then set your customer selling price.
                                 </p>
                               </div>
-                              <div className="flex flex-wrap items-center gap-2">
-                                <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none">
+                              {supersededCount > 0 && (
+                                <label
+                                  title="Show earlier superseded supplier quote rounds (v1, v2) alongside the latest offer"
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer select-none transition ${
+                                    showSupersededQuotes
+                                      ? 'bg-slate-900 text-white border-slate-900'
+                                      : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                                  }`}
+                                >
                                   <input
                                     type="checkbox"
                                     checked={showSupersededQuotes}
                                     onChange={(e) => setShowSupersededQuotes(e.target.checked)}
                                     className="rounded border-slate-300"
                                   />
-                                  <span>Show History</span>
+                                  <span>Include Earlier Quote Rounds ({supersededCount})</span>
                                 </label>
-                              </div>
+                              )}
                             </div>
                             <div className="overflow-x-auto border border-slate-200 rounded-xl">
                               <table className="w-full text-left text-xs">
@@ -5958,16 +7618,28 @@ export default function MaritimeDesk() {
                                   </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100">
-                                  {groupQuotesByGrade(reqSortedQuotes).map((grp) => (
+                                  {getRequestedGradeCoverage(linkedEnqRfq || activeRfq, reqSortedQuotes).groupsByRequestedGrade.map((grp) => (
                               <React.Fragment key={grp.grade}>
                                 <tr className="bg-slate-100/90 border-y border-slate-200">
                                   <td colSpan={6} className="px-4 py-2 text-[11px] font-bold uppercase tracking-wider text-slate-700">
                                     Fuel Grade: {grp.grade} ({grp.quotes.length} {grp.quotes.length === 1 ? 'quote' : 'quotes'})
-                                    {grp.lowestQuote ? ` • Best: ${grp.lowestQuote.supplier_name} @ ${grp.lowestQuote.currency} ${Number(grp.lowestQuote.quoted_price_mt).toFixed(2)}/MT` : ''}
+                                    {grp.lowestQuote ? ` • Best: ${grp.lowestQuote.supplier_name} @ ${grp.lowestQuote.currency} ${Number(grp.lowestQuote.quoted_price_mt).toFixed(2)}/MT` : ' • Pending Quote'}
                                     {grp.acceptedQuote ? ` • Accepted: ${grp.acceptedQuote.supplier_name}` : ''}
                                   </td>
                                 </tr>
-                                {grp.quotes.map((q) => {
+                                {grp.quotes.length === 0 ? (
+                                  <tr className="bg-amber-50/40 text-amber-900">
+                                    <td className="px-4 py-3 italic" colSpan={5}>
+                                      No supplier quote received yet for {grp.grade}
+                                      {grp.line ? ` (${formatQtyRange(grp.line.min_qty, grp.line.max_qty, grp.line.uom || 'MT')})` : ''}
+                                    </td>
+                                    <td className="px-4 py-3 text-right">
+                                      <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-semibold">
+                                        Pending
+                                      </span>
+                                    </td>
+                                  </tr>
+                                ) : grp.quotes.map((q) => {
                                   const isLowest = grp.lowestQuote && q.id === grp.lowestQuote.id;
                                   const isAccepted = q.status === 'ACCEPTED';
                                   const gradeHasAccepted = Boolean(grp.acceptedQuote);
@@ -6041,9 +7713,28 @@ export default function MaritimeDesk() {
                                             </button>
                                           )}
                                         </div>
-                                        <div className="text-[11px] text-slate-500 mt-0.5">
-                                          {q.supplier_email} • {q.rfq_id}
+                                        <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                                          <span>{q.supplier_email} • {q.rfq_id}</span>
+                                          {(() => {
+                                            const qPort = (rfqs.find((r) => r.id === q.rfq_id)?.port || '').trim();
+                                            const parentPorts = linkedEnqForScope ? splitCsvTokens(linkedEnqForScope.port) : [];
+                                            if (!qPort || parentPorts.length <= 1) return null;
+                                            return (
+                                              <span className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
+                                                {qPort}
+                                              </span>
+                                            );
+                                          })()}
                                         </div>
+                                        {(() => {
+                                          const supPending = getSupplierPendingGradesForQuote(q);
+                                          if (supPending.length === 0) return null;
+                                          return (
+                                            <div className="text-[10px] font-semibold text-amber-800 mt-0.5">
+                                              ⏳ Pending from this supplier: {supPending.join(', ')}
+                                            </div>
+                                          );
+                                        })()}
                                         {q.attachment_summary && (
                                           <div className="text-[10px] font-semibold text-purple-700 mt-0.5">
                                             📎 {q.attachment_summary}
@@ -6493,8 +8184,8 @@ export default function MaritimeDesk() {
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">Supported Fuel Grades</label>
                     <div className="flex flex-wrap gap-1.5 mb-1.5">
-                      {['VLSFO', 'HSFO', 'MGO', 'LSMGO'].map((g) => {
-                        const active = selectedGradesList.includes(g);
+                      {getAllFuelGradeOptions(selectedGradesList).map((g) => {
+                        const active = selectedGradesList.includes(g.toUpperCase());
                         return (
                           <button
                             key={g}
@@ -6511,6 +8202,37 @@ export default function MaritimeDesk() {
                           </button>
                         );
                       })}
+                    </div>
+                    <div className="flex gap-1.5 mb-1.5">
+                      <input
+                        value={supNewFuelInput}
+                        onChange={(e) => setSupNewFuelInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const val = supNewFuelInput.trim();
+                            if (!val) return;
+                            registerCustomFuelGrade(val);
+                            if (!selectedGradesList.includes(val.toUpperCase())) toggleSupGrade(val);
+                            setSupNewFuelInput('');
+                          }
+                        }}
+                        placeholder="Optional: add new fuel (e.g. Methanol)"
+                        className="flex-1 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const val = supNewFuelInput.trim();
+                          if (!val) return;
+                          registerCustomFuelGrade(val);
+                          if (!selectedGradesList.includes(val.toUpperCase())) toggleSupGrade(val);
+                          setSupNewFuelInput('');
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 text-xs font-semibold shrink-0"
+                      >
+                        + Add Fuel
+                      </button>
                     </div>
                     <input
                       value={supForm.fuel_grades}
@@ -7045,7 +8767,12 @@ export default function MaritimeDesk() {
               const cost = Number(offerModal.cost_price_mt || 0);
               const selling = Number(offerModal.offer_price_mt || 0);
               const margin = selling - cost;
-              const mktDiff = mkt ? Number(mkt.market_price_mt) - selling : null;
+              const liveMarketNum =
+                marketEditVal !== '' && Number.isFinite(Number(marketEditVal)) && Number(marketEditVal) > 0
+                  ? Number(marketEditVal)
+                  : null;
+              const effectiveMktPrice = liveMarketNum ?? (mkt ? Number(mkt.market_price_mt) : null);
+              const mktDiff = effectiveMktPrice != null ? effectiveMktPrice - selling : null;
               return (
                 <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
                   {/* Market Price Reference Strip */}
@@ -7055,22 +8782,49 @@ export default function MaritimeDesk() {
                         Market Reference Price ({offerModal.enquiry.port} • {offerModal.enquiry.fuel_grade})
                       </div>
                       <div className="text-xs text-slate-600 mt-0.5">
-                        {mkt ? (
+                        {effectiveMktPrice != null ? (
                           <>
-                            Index Benchmark: <strong className="text-slate-900 text-sm">{mkt.currency} {mkt.market_price_mt}/MT</strong>
-                            <span className="ml-2 text-slate-400">({mkt.source})</span>
+                            Index Benchmark:{' '}
+                            <strong className="text-slate-900 text-sm">
+                              {mkt?.currency || 'USD'} {effectiveMktPrice.toFixed(2)}/MT
+                            </strong>
+                            <span className="ml-2 text-slate-400">
+                              ({liveMarketNum != null && (!mkt || Number(mkt.market_price_mt) !== liveMarketNum) ? 'Live Preview' : mkt?.source || 'Manual Market Benchmark'})
+                            </span>
                           </>
                         ) : (
-                          <span>No benchmark saved yet for {offerModal.enquiry.port} — enter below to save</span>
+                          <span>No benchmark saved yet for {offerModal.enquiry.port} — enter below or sync live</span>
                         )}
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={syncingMarketPrices}
+                        onClick={() => handleSyncLiveMarketPrices({ targetPort: offerModal.enquiry.port, targetGrade: offerModal.enquiry.fuel_grade })}
+                        className="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                        title="Fetch live Ship & Bunker prices"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${syncingMarketPrices ? 'animate-spin' : ''}`} />
+                        {syncingMarketPrices ? 'Syncing...' : 'Sync Live'}
+                      </button>
                       <input
                         type="number"
                         step="0.5"
                         value={marketEditVal}
                         onChange={(e) => setMarketEditVal(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleSaveMarketPrice(offerModal.enquiry.port, offerModal.enquiry.fuel_grade, marketEditVal);
+                          }
+                        }}
+                        onBlur={() => {
+                          const num = Number(marketEditVal);
+                          if (Number.isFinite(num) && num > 0 && (!mkt || Number(mkt.market_price_mt) !== num)) {
+                            handleSaveMarketPrice(offerModal.enquiry.port, offerModal.enquiry.fuel_grade, num, true);
+                          }
+                        }}
                         placeholder="Market/MT"
                         className="w-24 border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-semibold"
                       />
@@ -7238,10 +8992,22 @@ export default function MaritimeDesk() {
                                 ? `${offerModal.enquiry.currency} ${mktDiff.toFixed(2)}/MT below market`
                                 : `${offerModal.enquiry.currency} ${Math.abs(mktDiff).toFixed(2)}/MT above market`}
                             </span>
-                          ) : (
-                            <span className="text-slate-300">
-                              Total: {offerModal.enquiry.currency} {(margin * Number(offerModal.enquiry.min_qty || 0)).toLocaleString()} – {(margin * Number(offerModal.enquiry.max_qty || 0)).toLocaleString()}
-                            </span>
+                          ) : offerModal.offer_price_mt !== '' && Number.isFinite(selling) ? (() => {
+                            const minQ = Number(offerModal.enquiry.min_qty || 0);
+                            const maxQ = Number(offerModal.enquiry.max_qty || 0);
+                            const fmtLocale = (offerModal.enquiry.currency || 'USD').toUpperCase() === 'INR' ? 'en-IN' : 'en-US';
+                            const minTot = Math.round(margin * minQ).toLocaleString(fmtLocale);
+                            const maxTot = Math.round(margin * maxQ).toLocaleString(fmtLocale);
+                            const sameQty = !maxQ || minQ === maxQ;
+                            return (
+                              <span className="text-slate-300">
+                                {sameQty
+                                  ? `Total: ${offerModal.enquiry.currency} ${minTot} (${minQ} ${offerModal.enquiry.uom || 'MT'})`
+                                  : `Total: ${offerModal.enquiry.currency} ${minTot} – ${maxTot} (${minQ}–${maxQ} ${offerModal.enquiry.uom || 'MT'})`}
+                              </span>
+                            );
+                          })() : (
+                            <span className="text-slate-400">Enter selling price to calculate total margin</span>
                           )}
                         </div>
                       </div>
@@ -7265,10 +9031,19 @@ export default function MaritimeDesk() {
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Offer Validity</label>
-                <input
-                  value={offerModal.validity}
-                  onChange={(e) => {
-                    const v = e.target.value;
+                {(() => {
+                  const validityPresets = [
+                    'Valid for 6 hours',
+                    'Valid for 12 hours',
+                    'Valid for 24 hours',
+                    'Valid for 48 hours',
+                    'Valid for 72 hours',
+                    'Valid until End of Day (17:00)',
+                    'Subject to Stem & Availability',
+                  ];
+                  const curVal = (offerModal.validity || '').trim();
+                  const opts = curVal && !validityPresets.includes(curVal) ? [curVal, ...validityPresets] : validityPresets;
+                  const updateValidity = (v) =>
                     setOfferModal((prev) => ({
                       ...prev,
                       validity: v,
@@ -7281,17 +9056,60 @@ export default function MaritimeDesk() {
                         prev.gradeSellingPrices || {}
                       ),
                     }));
-                  }}
-                  placeholder="e.g. Valid 24 hrs"
-                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                />
+                  return offerModal.isCustomValidity ? (
+                    <div className="flex gap-1.5">
+                      <input
+                        value={offerModal.validity}
+                        onChange={(e) => updateValidity(e.target.value)}
+                        placeholder="e.g. Valid 24 hrs"
+                        className="flex-1 border border-indigo-400 rounded-lg px-3 py-2 text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setOfferModal((prev) => ({ ...prev, isCustomValidity: false }))}
+                        className="px-2.5 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                      >
+                        List
+                      </button>
+                    </div>
+                  ) : (
+                    <select
+                      value={offerModal.validity || 'Valid for 24 hours'}
+                      onChange={(e) => {
+                        if (e.target.value === '__CUSTOM__') {
+                          setOfferModal((prev) => ({ ...prev, isCustomValidity: true }));
+                        } else {
+                          updateValidity(e.target.value);
+                        }
+                      }}
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
+                    >
+                      {opts.map((opt) => (
+                        <option key={opt} value={opt}>{opt}</option>
+                      ))}
+                      <option value="__CUSTOM__">+ Custom (Optional)...</option>
+                    </select>
+                  );
+                })()}
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Payment &amp; Delivery Terms</label>
-                <input
-                  value={offerModal.terms}
-                  onChange={(e) => {
-                    const tm = e.target.value;
+                {(() => {
+                  const termsPresets = [
+                    '30 Days',
+                    '30 Days Credit, Barge',
+                    '30 Days Credit, Ex-Pipe',
+                    '14 Days Credit',
+                    '15 Days Credit',
+                    '45 Days Credit',
+                    '60 Days Credit',
+                    'Advance Payment (Prepayment)',
+                    'Cash Against Documents (CAD)',
+                    'Letter of Credit (L/C)',
+                  ];
+                  const curTerms = (offerModal.terms || '').trim();
+                  const opts = curTerms && !termsPresets.includes(curTerms) ? [curTerms, ...termsPresets] : termsPresets;
+                  const updateTerms = (tm) =>
                     setOfferModal((prev) => ({
                       ...prev,
                       terms: tm,
@@ -7304,10 +9122,41 @@ export default function MaritimeDesk() {
                         prev.gradeSellingPrices || {}
                       ),
                     }));
-                  }}
-                  placeholder="e.g. 30 Days Credit, Barge"
-                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                />
+                  return offerModal.isCustomTerms ? (
+                    <div className="flex gap-1.5">
+                      <input
+                        value={offerModal.terms}
+                        onChange={(e) => updateTerms(e.target.value)}
+                        placeholder="e.g. 30 Days Credit, Barge"
+                        className="flex-1 border border-indigo-400 rounded-lg px-3 py-2 text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setOfferModal((prev) => ({ ...prev, isCustomTerms: false }))}
+                        className="px-2.5 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                      >
+                        List
+                      </button>
+                    </div>
+                  ) : (
+                    <select
+                      value={offerModal.terms || '30 Days'}
+                      onChange={(e) => {
+                        if (e.target.value === '__CUSTOM__') {
+                          setOfferModal((prev) => ({ ...prev, isCustomTerms: true }));
+                        } else {
+                          updateTerms(e.target.value);
+                        }
+                      }}
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
+                    >
+                      {opts.map((opt) => (
+                        <option key={opt} value={opt}>{opt}</option>
+                      ))}
+                      <option value="__CUSTOM__">+ Custom (Optional)...</option>
+                    </select>
+                  );
+                })()}
               </div>
             </div>
 
@@ -7482,17 +9331,41 @@ export default function MaritimeDesk() {
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Fuel Grade</label>
-                <select
-                  value={reviewQuoteModal.fuel_grade || 'VLSFO'}
-                  onChange={(e) => setReviewQuoteModal({ ...reviewQuoteModal, fuel_grade: e.target.value })}
-                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white font-semibold"
-                >
-                  <option value="VLSFO">VLSFO</option>
-                  <option value="HSFO">HSFO</option>
-                  <option value="MGO">MGO</option>
-                  <option value="LSMGO">LSMGO</option>
-                  <option value="ULSFO">ULSFO</option>
-                </select>
+                {reviewQuoteModal.isCustomGrade ? (
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={reviewQuoteModal.fuel_grade || ''}
+                      onChange={(e) => setReviewQuoteModal({ ...reviewQuoteModal, fuel_grade: e.target.value })}
+                      placeholder="e.g. Methanol"
+                      className="flex-1 border border-indigo-400 rounded-lg px-3 py-2 text-sm bg-white font-semibold"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setReviewQuoteModal({ ...reviewQuoteModal, isCustomGrade: false, fuel_grade: reviewQuoteModal.fuel_grade || 'VLSFO' })}
+                      className="px-2.5 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                    >
+                      List
+                    </button>
+                  </div>
+                ) : (
+                  <select
+                    value={reviewQuoteModal.fuel_grade || 'VLSFO'}
+                    onChange={(e) => {
+                      if (e.target.value === '__CUSTOM__') {
+                        setReviewQuoteModal({ ...reviewQuoteModal, isCustomGrade: true, fuel_grade: '' });
+                      } else {
+                        setReviewQuoteModal({ ...reviewQuoteModal, isCustomGrade: false, fuel_grade: e.target.value });
+                      }
+                    }}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white font-semibold"
+                  >
+                    {getAllFuelGradeOptions([reviewQuoteModal.fuel_grade]).map((g) => (
+                      <option key={g} value={g}>{g}</option>
+                    ))}
+                    <option value="__CUSTOM__">+ New Fuel (Optional)...</option>
+                  </select>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Currency</label>
@@ -7616,8 +9489,36 @@ export default function MaritimeDesk() {
       {/* Manual / Direct Email Intake Modal */}
       {showIntakeModal && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
-          <form onSubmit={handleManualIntake} className="bg-white rounded-xl max-w-lg w-full p-6 space-y-4">
+          <form onSubmit={handleManualIntake} className="bg-white rounded-xl max-w-2xl w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto">
             <h3 className="font-bold text-slate-900">Intake Customer Enquiry or Supplier Reply</h3>
+            <div>
+              <div className="text-[11px] font-bold uppercase text-slate-500 mb-1.5">Quick Demo Presets (Click to Fill):</div>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  ['Availability (HK)', 'James Wilson', 'james.wilson@marineproc.com', 'Fuel Availability Confirmation – MV Sea Pearl – Hong Kong', 'Dear Team,\n\nPlease confirm whether the following bunker grades are available at Hong Kong:\nVLSFO: 400 MT\nLSMGO: 75 MT\nVessel ETA: 24 December 2026\n\nRegards,\nJames Wilson'],
+                  ['Urgent', 'Elena Petrova', 'bunkers@seastarmaritime.com', 'URGENT Bunker Enquiry – MV Ocean Star – Singapore', 'Dear Team,\n\nUrgent stem required for MV Ocean Star (IMO 9876543) at Singapore.\nETA: 2026-12-22\nVLSFO: 500 MT\nMGO: 100 MT\nPlease quote ASAP.'],
+                  ['Multi-Port', 'Edward Wilson', 'edward.wilson@intlshipping.com', 'Enquiry for Annual Bunker Supply Agreement – Fleet Requirements', 'Dear Sales Team,\n\nWe are planning supply across Singapore, Fujairah, Rotterdam, Houston.\nVLSFO: 5,000 MT\nMGO: 800 MT\nPlease send your 12-month proposal.'],
+                  ['Missing Info', 'Capt. Rao', 'ops@coastalshipping.in', 'Bunker Enquiry – MV Horizon', 'Dear Team,\n\nKindly quote VLSFO for MV Horizon.\nPlease revert soon.'],
+                  ['Negotiation', 'Peter Johnson', 'peter.johnson@bunkerbuy.com', 'Request for Revised Bunker Offer – MV Atlantic Queen', 'Dear Team,\n\nWe have received your offer for VLSFO at USD 525/MT for Singapore. Please review your pricing and provide your best revised offer for 500 MT.'],
+                  ['Order Confirm', 'Andrew Thomas', 'andrew.thomas@fleet.com', 'Bunker Order Confirmation – MV Eastern Glory – Singapore', 'Dear Team,\n\nWe are pleased to confirm the bunker supply order as per your quotation.\nVessel: MV Eastern Glory\nPort: Singapore\nProduct: VLSFO 0.50%\nQuantity: 450 MT\nAgreed Price: USD 520/MT'],
+                  ['Qty Amend', 'Christopher Lee', 'c.lee@oceanexplorer.com', 'Amendment to Bunker Quantity – MV Ocean Explorer', 'Dear Team,\n\nOriginal requirement:\nVLSFO: 500 MT\n\nRevised requirement:\nVLSFO: 650 MT\nMGO: 50 MT\nPort: Singapore\nETA: 26 December 2026'],
+                  ['Cancellation', 'Richard Clark', 'r.clark@marinespirit.com', 'Cancellation Request – Bunker Order – MV Marine Spirit', 'Dear Team,\n\nWe would like to cancel the confirmed bunker supply.\nVessel: MV Marine Spirit\nPort: Fujairah\nQuantity: 400 MT VLSFO'],
+                  ['Credit Terms', 'Thomas Anderson', 't.anderson@seavoyager.com', 'Request for Credit Terms – Bunker Supply – MV Sea Voyager', 'Dear Team,\n\nExpected monthly bunker requirement is 3,000 MT across Singapore and Fujairah.\nKindly advise available credit period, approval requirements, and currency.'],
+                  ['Quality Issue', 'William Harris', 'w.harris@northernstar.com', 'Urgent – Bunker Quality Concern – MV Northern Star', 'Dear Supplier,\n\nUrgent concern regarding VLSFO supplied to MV Northern Star at Singapore.\nBDN Reference: BDN-2026-4587\nFuel analysis indicates off-spec parameters. Please provide Certificate of Quality.'],
+                  ['Invoice / BDN', 'George Martin', 'accounts@pacificglory.com', 'Request for Bunker Invoice and BDN – MV Pacific Glory', 'Dear Accounts Team,\n\nPlease provide the final invoice and Bunker Delivery Note for MV Pacific Glory at Rotterdam (VLSFO 350 MT).'],
+                  ['LNG / Biofuel', 'Samuel Roberts', 's.roberts@greenmarine.com', 'Enquiry for Alternative Marine Fuel Supply – Singapore', 'Dear Team,\n\nPlease confirm availability at Singapore for:\nLNG marine fuel: 300 MT\nB24 biofuel blend: 200 MT\nB30 biofuel blend: 150 MT'],
+                ].map(([label, sName, sMail, subj, bodyTxt]) => (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={() => setIntakeForm({ sender_name: sName, sender_email: sMail, subject: subj, body: bodyTxt })}
+                    className="px-2 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold"
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <input
                 required
@@ -7643,15 +9544,52 @@ export default function MaritimeDesk() {
               className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
             />
             <textarea
-              required
+              required={!intakePdfFile}
               rows={6}
-              placeholder="Paste full email body..."
+              placeholder={intakePdfFile ? 'Paste email body (optional when a PDF is attached)...' : 'Paste full email body...'}
               value={intakeForm.body}
               onChange={(e) => setIntakeForm({ ...intakeForm, body: e.target.value })}
               className="w-full border border-slate-300 rounded-lg p-3 text-sm"
             />
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold text-slate-700" htmlFor="intake-pdf">
+                Attach PDF (optional)
+              </label>
+              <input
+                id="intake-pdf"
+                type="file"
+                accept="application/pdf,.pdf"
+                onChange={(e) => {
+                  const file = e.target.files?.[0] || null;
+                  if (file && !file.name.toLowerCase().endsWith('.pdf')) {
+                    notify('Please select a PDF file.', 'error');
+                    e.target.value = '';
+                    setIntakePdfFile(null);
+                    return;
+                  }
+                  if (file && file.size > 15 * 1024 * 1024) {
+                    notify('PDF attachment must be 15 MB or smaller.', 'error');
+                    e.target.value = '';
+                    setIntakePdfFile(null);
+                    return;
+                  }
+                  setIntakePdfFile(file);
+                }}
+                className="block w-full text-xs text-slate-700 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-100 file:px-3 file:py-2 file:text-xs file:font-semibold hover:file:bg-slate-200"
+              />
+              <p className="text-[11px] text-slate-500">
+                PDFs up to 15 MB are accepted for Inbox review. Text-based PDFs are extracted automatically; scanned PDFs need manual review.
+              </p>
+            </div>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setShowIntakeModal(false)} className="px-4 py-2 text-xs border rounded-lg">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowIntakeModal(false);
+                  setIntakePdfFile(null);
+                }}
+                className="px-4 py-2 text-xs border rounded-lg"
+              >
                 Cancel
               </button>
               <button type="submit" className="px-4 py-2 text-xs bg-slate-900 text-white rounded-lg font-semibold">
@@ -7757,6 +9695,65 @@ export default function MaritimeDesk() {
                 {sendingSupplierConfirm
                   ? 'Sending...'
                   : `Send ${supplierConfirmModal.items.length} Confirmation Email${supplierConfirmModal.items.length > 1 ? 's' : ''}`}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Email Reply / Clarification Modal */}
+      {emailReplyModal && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+          <form onSubmit={handleSendEmailReply} className="bg-white rounded-2xl max-w-xl w-full p-6 space-y-4 shadow-2xl border border-slate-200">
+            <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="font-bold text-slate-900">{emailReplyModal.title}</h3>
+                <p className="text-xs text-slate-500 mt-0.5">To: {emailReplyModal.to_email}</p>
+              </div>
+              <button type="button" onClick={() => setEmailReplyModal(null)} className="p-1 text-slate-400 hover:text-slate-700">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Recipient Email</label>
+              <input
+                required
+                type="email"
+                value={emailReplyModal.to_email}
+                onChange={(e) => setEmailReplyModal({ ...emailReplyModal, to_email: e.target.value })}
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Subject</label>
+              <input
+                required
+                value={emailReplyModal.subject}
+                onChange={(e) => setEmailReplyModal({ ...emailReplyModal, subject: e.target.value })}
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Email Message</label>
+              <textarea
+                required
+                rows={8}
+                value={emailReplyModal.body}
+                onChange={(e) => setEmailReplyModal({ ...emailReplyModal, body: e.target.value })}
+                className="w-full border border-slate-300 rounded-lg p-3 text-xs font-mono"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+              <button type="button" onClick={() => setEmailReplyModal(null)} className="px-4 py-2 text-xs border rounded-lg">
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={sendingEmailReply}
+                className="px-4 py-2 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-semibold flex items-center gap-1.5"
+              >
+                <Send className="w-3.5 h-3.5" />
+                {sendingEmailReply ? 'Sending...' : 'Send & Mark Handled'}
               </button>
             </div>
           </form>
